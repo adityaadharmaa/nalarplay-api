@@ -189,8 +189,7 @@ export async function creditTopupIdempotent(params: {
       const { data: profile } = await supabase
         .from('profiles')
         .select('diamonds')
-        .eq('id', row.user_id)
-        .maybeSingle();
+        .eq('id', row.user_id).maybeSingle();
 
       if (profile) {
         await supabase
@@ -306,8 +305,7 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
     const { data: profile } = await supabase
       .from('profiles')
       .select('diamonds, coins')
-      .eq('id', user.id)
-      .maybeSingle();
+      .eq('id', user.id).maybeSingle();
 
     return {
       diamonds: Number(profile?.diamonds ?? 0),

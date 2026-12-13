@@ -30,8 +30,7 @@ export const requireAuth = createMiddleware<AppEnv>(async (c, next) => {
   const { data: profile } = await supabase
     .from('profiles')
     .select('is_banned')
-    .eq('id', user.id)
-    .maybeSingle();
+    .eq('id', user.id).maybeSingle();
 
   if (profile?.is_banned) {
     return c.json({ ok: false, error: 'Akun Anda sedang diblokir' }, 403);
