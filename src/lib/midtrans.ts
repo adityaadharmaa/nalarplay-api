@@ -93,68 +93,69 @@ export async function createMidtransQrisCheckout(
   params: MidtransChargeParams
 ): Promise<MidtransChargeResult> {
   const authHeader = getMidtransAuthHeader();
-  const coreBase = getMidtransCoreBaseUrl();
+  const useCoreQris = process.env.MIDTRANS_USE_CORE_QRIS === 'true';
 
-  // 1. Coba Core API QRIS (/v2/charge) agar QRIS langsung tampil in-app
-  const coreResponse = await fetch(`${coreBase}/v2/charge`, {
-    method: 'POST',
-    headers: {
-      Accept: 'application/json',
-      'Content-Type': 'application/json',
-      Authorization: authHeader,
-    },
-    body: JSON.stringify({
-      payment_type: 'qris',
-      transaction_details: {
-        order_id: params.orderId,
-        gross_amount: params.grossAmountIdr,
+  if (useCoreQris) {
+    const coreBase = getMidtransCoreBaseUrl();
+    const coreResponse = await fetch(`${coreBase}/v2/charge`, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        Authorization: authHeader,
       },
-      item_details: [
-        {
-          id: params.itemId,
-          price: params.grossAmountIdr,
-          quantity: 1,
-          name: params.itemName.slice(0, 50),
+      body: JSON.stringify({
+        payment_type: 'qris',
+        transaction_details: {
+          order_id: params.orderId,
+          gross_amount: params.grossAmountIdr,
         },
-      ],
-      customer_details: {
-        first_name: (params.customerName || 'Player NalarPlay').slice(0, 50),
-        email: params.customerEmail || 'player@nalarplay.tech',
-      },
-      custom_expiry: {
-        expiry_duration: 15,
-        unit: 'minute',
-      },
-    }),
-  });
+        item_details: [
+          {
+            id: params.itemId,
+            price: params.grossAmountIdr,
+            quantity: 1,
+            name: params.itemName.slice(0, 50),
+          },
+        ],
+        customer_details: {
+          first_name: (params.customerName || 'Player NalarPlay').slice(0, 50),
+          email: params.customerEmail || 'player@nalarplay.tech',
+        },
+        custom_expiry: {
+          expiry_duration: 15,
+          unit: 'minute',
+        },
+      }),
+    });
 
-  const coreData = (await coreResponse.json()) as {
-    status_code?: string;
-    status_message?: string;
-    transaction_id?: string;
-    qr_string?: string;
-    expiry_time?: string;
-    actions?: Array<{ name?: string; url?: string }>;
-  };
-
-  if (coreResponse.ok && (coreData.status_code === '201' || coreData.status_code === '200')) {
-    const qrAction = coreData.actions?.find((a) => a.name === 'generate-qr-code');
-    const expiresAt = coreData.expiry_time
-      ? new Date(coreData.expiry_time.replace(' ', 'T') + '+07:00').toISOString()
-      : new Date(Date.now() + 15 * 60 * 1000).toISOString();
-
-    return {
-      checkoutMode: 'qris',
-      transactionId: coreData.transaction_id ?? null,
-      qrString: coreData.qr_string ?? null,
-      qrUrl: qrAction?.url ?? null,
-      snapToken: null,
-      redirectUrl: null,
-      expiresAt,
+    const coreData = (await coreResponse.json()) as {
+      status_code?: string;
+      transaction_id?: string;
+      qr_string?: string;
+      expiry_time?: string;
+      actions?: Array<{ name?: string; url?: string }>;
     };
+
+    if (coreResponse.ok && (coreData.status_code === '201' || coreData.status_code === '200')) {
+      const qrAction = coreData.actions?.find((a) => a.name === 'generate-qr-code');
+      const expiresAt = coreData.expiry_time
+        ? new Date(coreData.expiry_time.replace(' ', 'T') + '+07:00').toISOString()
+        : new Date(Date.now() + 15 * 60 * 1000).toISOString();
+
+      return {
+        checkoutMode: 'qris',
+        transactionId: coreData.transaction_id ?? null,
+        qrString: coreData.qr_string ?? null,
+        qrUrl: qrAction?.url ?? null,
+        snapToken: null,
+        redirectUrl: null,
+        expiresAt,
+      };
+    }
   }
 
-  // 2. Fallback otomatis ke Midtrans Snap QRIS jika Core API QRIS belum diaktifkan di akun Sandbox
+  // Default: Midtrans Snap QRIS (aktif bawaan di semua akun Sandbox & Production)
   const snapBase = getMidtransSnapBaseUrl();
   const snapResponse = await fetch(`${snapBase}/snap/v1/transactions`, {
     method: 'POST',
@@ -168,7 +169,7 @@ export async function createMidtransQrisCheckout(
         order_id: params.orderId,
         gross_amount: params.grossAmountIdr,
       },
-      enabled_payments: ['other_qris', 'gopay'],
+      enabled_payments: ['other_qris', 'gopay', 'shopeepay'],
       item_details: [
         {
           id: params.itemId,
@@ -195,10 +196,7 @@ export async function createMidtransQrisCheckout(
   };
 
   if (!snapResponse.ok || !snapData.token) {
-    const errMsg =
-      snapData.error_messages?.join(', ') ||
-      coreData.status_message ||
-      'Gagal membuat transaksi Midtrans';
+    const errMsg = snapData.error_messages?.join(', ') || 'Gagal membuat transaksi Midtrans Snap';
     throw new Error(errMsg);
   }
 
