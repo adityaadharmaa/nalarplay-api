@@ -1,1 +1,37 @@
 
+import { Hono } from 'hono';
+import { logger } from 'hono/logger';
+import { createAppCors } from './middleware/cors.js';
+import { healthRoutes } from './routes/health.js';
+import { webhookRoutes } from './routes/webhooks.js';
+
+export const app = new Hono();
+
+app.use('*', logger());
+app.use('*', createAppCors());
+
+app.get('/', (c) => {
+  return c.json({
+    ok: true,
+    name: 'NalarPlay API',
+    version: '1.0.0',
+  });
+});
+
+app.route('/health', healthRoutes);
+app.route('/webhooks', webhookRoutes);
+
+app.notFound((c) => {
+  return c.json({ ok: false, error: 'Endpoint tidak ditemukan' }, 404);
+});
+
+app.onError((err, c) => {
+  console.error('[NalarPlay API Error]', err);
+  return c.json(
+    {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Internal Server Error',
+    },
+    500
+  );
+});
