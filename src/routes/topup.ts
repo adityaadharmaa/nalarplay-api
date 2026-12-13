@@ -69,7 +69,15 @@ topupRoutes.post('/sync', requireAuth, async (c) => {
 
   try {
     const result = await syncTopupOrder(user, orderId);
-    return c.json({ ok: true, ...result });
+    return c.json({
+      ok: true,
+      ...result,
+      diamonds: result.wallet.diamonds,
+      newDiamonds: result.wallet.diamonds,
+      balance: result.wallet.diamonds,
+      coins: result.wallet.coins,
+      newCoins: result.wallet.coins,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Gagal sinkronisasi top-up';
     const status = message.includes('tidak ditemukan') ? 404 : 500;
