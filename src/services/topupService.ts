@@ -5,6 +5,7 @@ import {
   fetchMidtransTransactionStatus,
   normalizeMidtransStatus,
 } from '../lib/midtrans.js';
+import { getUserBalances } from './walletService.js';
 import type { CreateTopupInput, TopupOrderResponse, TopupPackage } from '../types/topup.js';
 
 const STORAGE_BUCKET = 'game-assets';
@@ -134,7 +135,6 @@ export async function creditTopupIdempotent(params: {
   const supabase = getSupabaseAdmin();
   const { orderId, gatewayRefId = null, paymentChannel = 'qris', rawPayload = null } = params;
 
-  // Coba panggil RPC credit_topup_by_order_id dengan variasi parameter yang mungkin terdaftar
   const rpcAttempts: Array<Record<string, unknown>> = [
     {
       p_order_id: orderId,
@@ -174,7 +174,7 @@ export async function creditTopupIdempotent(params: {
       updated_at: nowIso,
     })
     .eq('order_id', orderId)
-    .neq('status', 'paid')
+    .not('status', 'in', '("paid","credited")')
     .select('user_id, coins_amount, bonus_coins');
 
   if (updateErr) {
@@ -189,7 +189,8 @@ export async function creditTopupIdempotent(params: {
       const { data: profile } = await supabase
         .from('profiles')
         .select('diamonds')
-        .eq('id', row.user_id).maybeSingle();
+        .eq('id', row.user_id)
+        .maybeSingle();
 
       if (profile) {
         await supabase
@@ -218,6 +219,11 @@ export async function createTopupOrder(
     throw new Error('Paket Top-Up tidak ditemukan atau sudah tidak aktif');
   }
 
+  const grossAmountIdr = toCleanInt(selected.priceIdr);
+  if (grossAmountIdr < 1000) {
+    throw new Error(`Nominal paket "${selected.name}" tidak valid`);
+  }
+
   const supabase = getSupabaseAdmin();
   const orderId = `NP-MID-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
   const totalDiamonds = selected.diamonds + selected.bonusDiamonds;
@@ -225,11 +231,6 @@ export async function createTopupOrder(
   const resolvedName =
     input.customerName ||
     (typeof user.user_metadata?.full_name === 'string' ? user.user_metadata.full_name : undefined);
-
-  const grossAmountIdr = toCleanInt(selected.priceIdr);
-  if (grossAmountIdr < 1000) {
-    throw new Error(`Nominal paket "${selected.name}" tidak valid`);
-  }
 
   const checkout = await createMidtransQrisCheckout({
     orderId,
@@ -251,7 +252,7 @@ export async function createTopupOrder(
     provider: 'midtrans',
     payment_channel: paymentChannel,
     package_name: selected.name,
-    amount_idr: Math.round(selected.priceIdr),
+    amount_idr: grossAmountIdr,
     coins_amount: Math.round(selected.diamonds),
     bonus_coins: Math.round(selected.bonusDiamonds),
     status: 'pending',
@@ -270,7 +271,7 @@ export async function createTopupOrder(
     diamonds: selected.diamonds,
     bonusDiamonds: selected.bonusDiamonds,
     totalDiamonds,
-    amountIdr: selected.priceIdr,
+    amountIdr: grossAmountIdr,
     status: 'pending',
     checkoutMode: checkout.checkoutMode,
     qrString: checkout.qrString,
@@ -299,46 +300,12 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
     throw new Error('Transaksi top-up tidak ditemukan');
   }
 
+  const targetUserId = String(tx.user_id || user.id);
   const totalOrderDiamonds = Number(tx.coins_amount ?? 0) + Number(tx.bonus_coins ?? 0);
 
-  const getWalletSnapshot = async () => {
-    let profile: Record<string, unknown> | null = null;
-
-    if (true) {
-      const { data } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', user.id)
-        .maybeSingle();
-      if (data) profile = data as Record<string, unknown>;
-    }
-
-    if (!profile && false) {
-      const { data } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('user_id', user.id)
-        .maybeSingle();
-      if (data) profile = data as Record<string, unknown>;
-    }
-
-    if (!profile && true && user.email) {
-      const { data } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('email', user.email)
-        .maybeSingle();
-      if (data) profile = data as Record<string, unknown>;
-    }
-
-    return {
-      diamonds: Number(profile?.diamonds ?? profile?.diamond_balance ?? 0),
-      coins: Number(profile?.coins ?? profile?.coin_balance ?? 0),
-    };
-  };
-
-  if (tx.status === 'paid') {
-    const wallet = await getWalletSnapshot();
+  // Jika status transaksi sudah credited/paid di database, langsung query saldo asli dari profiles
+  if (tx.status === 'paid' || tx.status === 'credited') {
+    const wallet = await getUserBalances(targetUserId);
     return {
       orderId,
       status: 'paid' as const,
@@ -350,7 +317,7 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
 
   const midtransStatus = await fetchMidtransTransactionStatus(orderId);
   if (midtransStatus.status_code === '404') {
-    const wallet = await getWalletSnapshot();
+    const wallet = await getUserBalances(targetUserId);
     return {
       orderId,
       status: 'pending' as const,
@@ -373,7 +340,8 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
       rawPayload: midtransStatus,
     });
 
-    const wallet = await getWalletSnapshot();
+    // Query langsung SELECT diamonds, coins FROM profiles WHERE id = targetUserId setelah RPC selesai
+    const wallet = await getUserBalances(targetUserId);
     return {
       orderId,
       status: 'paid' as const,
@@ -393,10 +361,10 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
         updated_at: new Date().toISOString(),
       })
       .eq('order_id', orderId)
-      .neq('status', 'paid');
+      .not('status', 'in', '("paid","credited")');
   }
 
-  const wallet = await getWalletSnapshot();
+  const wallet = await getUserBalances(targetUserId);
   return {
     orderId,
     status: normalized,
