@@ -129,18 +129,28 @@ export async function createTopupOrder(
   const orderId = `NP-MID-${Date.now()}-${suffix}`;
   const totalDiamonds = selected.diamonds + selected.bonusDiamonds;
 
-  const { error: insertError } = await supabase.from('topup_transactions').insert({
+  let { error: insertError } = await supabase.from('topup_transactions').insert({
     order_id: orderId,
     user_id: user.id,
     package_id: selected.id,
-    package_name: selected.name,
-    diamonds: selected.diamonds,
-    bonus_diamonds: selected.bonusDiamonds,
+    diamonds: totalDiamonds,
     amount_idr: selected.priceIdr,
     status: 'pending',
     provider: 'midtrans',
     payment_type: 'qris',
   });
+
+  if (insertError && insertError.message.includes('schema cache')) {
+    const retry = await supabase.from('topup_transactions').insert({
+      order_id: orderId,
+      user_id: user.id,
+      package_id: selected.id,
+      diamonds: totalDiamonds,
+      amount_idr: selected.priceIdr,
+      status: 'pending',
+    });
+    insertError = retry.error;
+  }
 
   if (insertError) {
     throw new Error(`Gagal mencatat order top-up: ${insertError.message}`);
@@ -226,7 +236,7 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
       orderId,
       status: 'paid' as const,
       alreadyCredited: true,
-      creditedDiamonds: Number(tx.diamonds ?? 0) + Number(tx.bonus_diamonds ?? 0),
+      creditedDiamonds: Number(tx.diamonds ?? 0),
       wallet,
     };
   }
@@ -265,7 +275,7 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
       orderId,
       status: 'paid' as const,
       alreadyCredited: false,
-      creditedDiamonds: Number(tx.diamonds ?? 0) + Number(tx.bonus_diamonds ?? 0),
+      creditedDiamonds: Number(tx.diamonds ?? 0),
       wallet,
     };
   }
