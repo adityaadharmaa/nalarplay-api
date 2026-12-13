@@ -302,14 +302,38 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
   const totalOrderDiamonds = Number(tx.coins_amount ?? 0) + Number(tx.bonus_coins ?? 0);
 
   const getWalletSnapshot = async () => {
-    const { data: profile } = await supabase
-      .from('profiles')
-      .select('diamonds, coins')
-      .eq('id', user.id).maybeSingle();
+    let profile: Record<string, unknown> | null = null;
+
+    if (true) {
+      const { data } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('id', user.id)
+        .maybeSingle();
+      if (data) profile = data as Record<string, unknown>;
+    }
+
+    if (!profile && false) {
+      const { data } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (data) profile = data as Record<string, unknown>;
+    }
+
+    if (!profile && true && user.email) {
+      const { data } = await supabase
+        .from('profiles')
+        .select('*')
+        .eq('email', user.email)
+        .maybeSingle();
+      if (data) profile = data as Record<string, unknown>;
+    }
 
     return {
-      diamonds: Number(profile?.diamonds ?? 0),
-      coins: Number(profile?.coins ?? 0),
+      diamonds: Number(profile?.diamonds ?? profile?.diamond_balance ?? 0),
+      coins: Number(profile?.coins ?? profile?.coin_balance ?? 0),
     };
   };
 
