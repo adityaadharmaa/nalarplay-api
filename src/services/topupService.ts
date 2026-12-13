@@ -53,6 +53,17 @@ const DEFAULT_TOPUP_PACKAGES: TopupPackage[] = [
   },
 ];
 
+function toCleanInt(val: unknown): number {
+  if (typeof val === 'number') {
+    return Number.isFinite(val) ? Math.round(val) : 0;
+  }
+  if (typeof val === 'string') {
+    const digits = val.replace(/[^\d]/g, '');
+    return digits ? Number.parseInt(digits, 10) : 0;
+  }
+  return 0;
+}
+
 function normalizePackageList(raw: unknown): TopupPackage[] {
   const list = Array.isArray(raw)
     ? raw
@@ -64,15 +75,21 @@ function normalizePackageList(raw: unknown): TopupPackage[] {
     .map((item, idx): TopupPackage | null => {
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
-      const diamonds = Number(obj.diamonds ?? obj.coins_amount ?? obj.coins ?? 0);
-      const priceIdr = Number(obj.priceIdr ?? obj.price_idr ?? obj.amount_idr ?? obj.price ?? 0);
-      if (!diamonds || priceIdr < 1000) return null;
+      const diamonds = toCleanInt(obj.diamonds ?? obj.coinsAmount ?? obj.coins_amount ?? obj.coins ?? 0);
+      const priceIdr = toCleanInt(
+        obj.priceIdr ?? obj.price_idr ?? obj.amountIdr ?? obj.amount_idr ?? obj.amount ?? obj.price ?? 0
+      );
+      if (!Number.isFinite(diamonds) || diamonds <= 0 || !Number.isFinite(priceIdr) || priceIdr < 1000) {
+        return null;
+      }
 
       return {
         id: String(obj.id || `pkg-${idx + 1}`),
         name: String(obj.name || obj.label || obj.package_name || `${diamonds} Berlian`),
         diamonds,
-        bonusDiamonds: Number(obj.bonusDiamonds ?? obj.bonus_diamonds ?? obj.bonus_coins ?? obj.bonus ?? 0),
+        bonusDiamonds: toCleanInt(
+          obj.bonusDiamonds ?? obj.bonus_diamonds ?? obj.bonusCoins ?? obj.bonus_coins ?? obj.bonus ?? 0
+        ),
         priceIdr,
         badge: obj.badge ? String(obj.badge) : null,
         popular: Boolean(obj.popular ?? obj.isPopular),
@@ -191,7 +208,7 @@ export async function createTopupOrder(
   user: User,
   input: CreateTopupInput
 ): Promise<TopupOrderResponse> {
-  const packageId = input.packageId?.trim();
+  const packageId = (input.packageId || input.package_id || input.id || '').trim();
   if (!packageId) {
     throw new Error('packageId wajib diisi');
   }
@@ -210,9 +227,14 @@ export async function createTopupOrder(
     input.customerName ||
     (typeof user.user_metadata?.full_name === 'string' ? user.user_metadata.full_name : undefined);
 
+  const grossAmountIdr = toCleanInt(selected.priceIdr);
+  if (grossAmountIdr < 1000) {
+    throw new Error(`Nominal paket "${selected.name}" tidak valid`);
+  }
+
   const checkout = await createMidtransQrisCheckout({
     orderId,
-    grossAmountIdr: Math.round(selected.priceIdr),
+    grossAmountIdr,
     itemId: selected.id,
     itemName: `${selected.name} (${totalDiamonds} Berlian)`,
     customerName: resolvedName,

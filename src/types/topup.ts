@@ -10,7 +10,9 @@ export interface TopupPackage {
 }
 
 export interface CreateTopupInput {
-  packageId: string;
+  packageId?: string;
+  package_id?: string;
+  id?: string;
   customerName?: string;
   customerEmail?: string;
 }
