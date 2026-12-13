@@ -121,9 +121,6 @@ export async function createMidtransQrisCheckout(
         first_name: (params.customerName || 'Player NalarPlay').slice(0, 50),
         email: params.customerEmail || 'player@nalarplay.tech',
       },
-      qris: {
-        acquirer: 'gopay',
-      },
       custom_expiry: {
         expiry_duration: 15,
         unit: 'minute',
