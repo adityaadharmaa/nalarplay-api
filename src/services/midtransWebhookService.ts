@@ -1,5 +1,6 @@
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { normalizeMidtransStatus } from '../lib/midtrans.js';
+import { creditTopupIdempotent } from './topupService.js';
 import type { MidtransNotificationPayload } from '../types/midtrans.js';
 
 const CROWDFUNDING_BUCKET = 'game-assets';
@@ -31,7 +32,6 @@ export async function processMidtransNotification(payload: MidtransNotificationP
         };
       }
 
-      // Fallback jika fungsi RPC credit_server_donation_by_order_id belum dibuat di Supabase
       console.warn('[Midtrans Webhook] RPC credit_server_donation_by_order_id fallback:', error.message);
       await fallbackCreditServerDonation(orderId, grossAmountIdr, payload);
 
@@ -58,23 +58,19 @@ export async function processMidtransNotification(payload: MidtransNotificationP
 
   // 2. Routing Top-Up Berlian (Prefix: NP-MID-* atau default topup)
   if (state === 'paid') {
-    const { data, error } = await supabase.rpc('credit_topup_by_order_id', {
-      p_order_id: orderId,
-      p_transaction_id: payload.transaction_id ?? null,
-      p_payment_type: payload.payment_type ?? 'qris',
-      p_raw_payload: payload,
+    const res = await creditTopupIdempotent({
+      orderId,
+      gatewayRefId: payload.transaction_id ?? null,
+      paymentChannel: payload.payment_type ?? 'qris',
+      rawPayload: payload,
     });
-
-    if (error) {
-      throw new Error(`RPC credit_topup_by_order_id gagal (${orderId}): ${error.message}`);
-    }
 
     return {
       domain: 'topup',
       orderId,
       state,
-      method: 'rpc',
-      result: data,
+      method: res.method,
+      result: res.data,
     };
   }
 
@@ -82,8 +78,9 @@ export async function processMidtransNotification(payload: MidtransNotificationP
     .from('topup_transactions')
     .update({
       status: state === 'pending' ? 'pending' : 'failed',
-      payment_type: payload.payment_type ?? null,
-      provider_tx_id: payload.transaction_id ?? null,
+      payment_channel: payload.payment_type ?? 'qris',
+      gateway_ref_id: payload.transaction_id ?? null,
+      raw_webhook: payload,
       updated_at: new Date().toISOString(),
     })
     .eq('order_id', orderId)
@@ -133,7 +130,6 @@ async function fallbackCreditServerDonation(
       }
     }
 
-    // Sinkronisasi akumulasi dana di Storage fallback JSON
     const { data: fileBlob } = await supabase.storage
       .from(CROWDFUNDING_BUCKET)
       .download(CROWDFUNDING_JSON_PATH);

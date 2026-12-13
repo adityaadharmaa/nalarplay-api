@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import type { User } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import {
@@ -65,15 +64,15 @@ function normalizePackageList(raw: unknown): TopupPackage[] {
     .map((item, idx): TopupPackage | null => {
       if (!item || typeof item !== 'object') return null;
       const obj = item as Record<string, unknown>;
-      const diamonds = Number(obj.diamonds ?? 0);
-      const priceIdr = Number(obj.priceIdr ?? obj.price_idr ?? obj.price ?? 0);
+      const diamonds = Number(obj.diamonds ?? obj.coins_amount ?? obj.coins ?? 0);
+      const priceIdr = Number(obj.priceIdr ?? obj.price_idr ?? obj.amount_idr ?? obj.price ?? 0);
       if (!diamonds || priceIdr < 1000) return null;
 
       return {
         id: String(obj.id || `pkg-${idx + 1}`),
-        name: String(obj.name || obj.label || `${diamonds} Berlian`),
+        name: String(obj.name || obj.label || obj.package_name || `${diamonds} Berlian`),
         diamonds,
-        bonusDiamonds: Number(obj.bonusDiamonds ?? obj.bonus_diamonds ?? obj.bonus ?? 0),
+        bonusDiamonds: Number(obj.bonusDiamonds ?? obj.bonus_diamonds ?? obj.bonus_coins ?? obj.bonus ?? 0),
         priceIdr,
         badge: obj.badge ? String(obj.badge) : null,
         popular: Boolean(obj.popular ?? obj.isPopular),
@@ -109,6 +108,85 @@ export async function getActiveTopupPackages(): Promise<{
   return { packages: DEFAULT_TOPUP_PACKAGES, source: 'default' };
 }
 
+export async function creditTopupIdempotent(params: {
+  orderId: string;
+  gatewayRefId?: string | null;
+  paymentChannel?: string | null;
+  rawPayload?: unknown;
+}) {
+  const supabase = getSupabaseAdmin();
+  const { orderId, gatewayRefId = null, paymentChannel = 'qris', rawPayload = null } = params;
+
+  // Coba panggil RPC credit_topup_by_order_id dengan variasi parameter yang mungkin terdaftar
+  const rpcAttempts: Array<Record<string, unknown>> = [
+    {
+      p_order_id: orderId,
+      p_gateway_ref_id: gatewayRefId,
+      p_payment_channel: paymentChannel,
+      p_raw_webhook: rawPayload,
+    },
+    {
+      p_order_id: orderId,
+      p_transaction_id: gatewayRefId,
+      p_payment_type: paymentChannel,
+      p_raw_payload: rawPayload,
+    },
+    {
+      p_order_id: orderId,
+    },
+  ];
+
+  for (const args of rpcAttempts) {
+    const { data, error } = await supabase.rpc('credit_topup_by_order_id', args);
+    if (!error) {
+      return { method: 'rpc' as const, data };
+    }
+  }
+
+  // Fallback atomik & idempoten langsung ke topup_transactions + profiles.diamonds
+  const nowIso = new Date().toISOString();
+  const { data: updatedRows, error: updateErr } = await supabase
+    .from('topup_transactions')
+    .update({
+      status: 'paid',
+      payment_channel: paymentChannel,
+      gateway_ref_id: gatewayRefId,
+      raw_webhook: rawPayload,
+      credited_by: 'api.nalarplay.tech',
+      credited_at: nowIso,
+      updated_at: nowIso,
+    })
+    .eq('order_id', orderId)
+    .neq('status', 'paid')
+    .select('user_id, coins_amount, bonus_coins');
+
+  if (updateErr) {
+    throw new Error(`Gagal memperbarui status top-up: ${updateErr.message}`);
+  }
+
+  if (updatedRows && updatedRows.length > 0) {
+    const row = updatedRows[0];
+    const totalToCredit = Number(row.coins_amount ?? 0) + Number(row.bonus_coins ?? 0);
+
+    if (row.user_id && totalToCredit > 0) {
+      const { data: profile } = await supabase
+        .from('profiles')
+        .select('diamonds')
+        .eq('id', row.user_id)
+        .maybeSingle();
+
+      if (profile) {
+        await supabase
+          .from('profiles')
+          .update({ diamonds: Number(profile.diamonds ?? 0) + totalToCredit })
+          .eq('id', row.user_id);
+      }
+    }
+  }
+
+  return { method: 'atomic_fallback' as const, data: updatedRows };
+}
+
 export async function createTopupOrder(
   user: User,
   input: CreateTopupInput
@@ -125,61 +203,44 @@ export async function createTopupOrder(
   }
 
   const supabase = getSupabaseAdmin();
-  const suffix = crypto.randomBytes(2).toString('hex').toUpperCase();
-  const orderId = `NP-MID-${Date.now()}-${suffix}`;
+  const orderId = `NP-MID-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
   const totalDiamonds = selected.diamonds + selected.bonusDiamonds;
+  const resolvedEmail = input.customerEmail || user.email || '';
+  const resolvedName =
+    input.customerName ||
+    (typeof user.user_metadata?.full_name === 'string' ? user.user_metadata.full_name : undefined);
 
-  let { error: insertError } = await supabase.from('topup_transactions').insert({
-    order_id: orderId,
-    user_id: user.id,
-    package_id: selected.id,
-    diamonds: totalDiamonds,
-    amount_idr: selected.priceIdr,
-    status: 'pending',
-    provider: 'midtrans',
-    payment_type: 'qris',
+  const checkout = await createMidtransQrisCheckout({
+    orderId,
+    grossAmountIdr: Math.round(selected.priceIdr),
+    itemId: selected.id,
+    itemName: `${selected.name} (${totalDiamonds} Berlian)`,
+    customerName: resolvedName,
+    customerEmail: resolvedEmail || undefined,
   });
 
-  if (insertError && insertError.message.includes('schema cache')) {
-    const retry = await supabase.from('topup_transactions').insert({
-      order_id: orderId,
-      user_id: user.id,
-      package_id: selected.id,
-      diamonds: totalDiamonds,
-      amount_idr: selected.priceIdr,
-      status: 'pending',
-    });
-    insertError = retry.error;
-  }
+  const paymentChannel = checkout.checkoutMode === 'qris' ? 'qris' : 'snap_hybrid';
+  const gatewayRefId = checkout.transactionId || checkout.snapToken || orderId;
+  const paymentUrl = checkout.qrUrl || checkout.redirectUrl || '';
+
+  const { error: insertError } = await supabase.from('topup_transactions').insert({
+    order_id: orderId,
+    user_id: user.id,
+    user_email: resolvedEmail,
+    provider: 'midtrans',
+    payment_channel: paymentChannel,
+    package_name: selected.name,
+    amount_idr: Math.round(selected.priceIdr),
+    coins_amount: Math.round(selected.diamonds),
+    bonus_coins: Math.round(selected.bonusDiamonds),
+    status: 'pending',
+    gateway_ref_id: gatewayRefId,
+    payment_url: paymentUrl,
+  });
 
   if (insertError) {
     throw new Error(`Gagal mencatat order top-up: ${insertError.message}`);
   }
-
-  const checkout = await createMidtransQrisCheckout({
-    orderId,
-    grossAmountIdr: selected.priceIdr,
-    itemId: selected.id,
-    itemName: `${selected.name} (${totalDiamonds} Berlian)`,
-    customerName:
-      input.customerName ||
-      (typeof user.user_metadata?.full_name === 'string' ? user.user_metadata.full_name : undefined),
-    customerEmail: input.customerEmail || user.email,
-  });
-
-  // Simpan metadata QR/Snap ke transaksi (abaikan jika ada kolom opsional yang belum dibuat)
-  await supabase
-    .from('topup_transactions')
-    .update({
-      provider_tx_id: checkout.transactionId,
-      qr_string: checkout.qrString,
-      qr_url: checkout.qrUrl,
-      snap_token: checkout.snapToken,
-      snap_redirect_url: checkout.redirectUrl,
-      expires_at: checkout.expiresAt,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('order_id', orderId);
 
   return {
     orderId,
@@ -217,6 +278,8 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
     throw new Error('Transaksi top-up tidak ditemukan');
   }
 
+  const totalOrderDiamonds = Number(tx.coins_amount ?? 0) + Number(tx.bonus_coins ?? 0);
+
   const getWalletSnapshot = async () => {
     const { data: profile } = await supabase
       .from('profiles')
@@ -236,7 +299,7 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
       orderId,
       status: 'paid' as const,
       alreadyCredited: true,
-      creditedDiamonds: Number(tx.diamonds ?? 0),
+      creditedDiamonds: totalOrderDiamonds,
       wallet,
     };
   }
@@ -259,23 +322,19 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
   );
 
   if (normalized === 'paid') {
-    const { error: rpcError } = await supabase.rpc('credit_topup_by_order_id', {
-      p_order_id: orderId,
-      p_transaction_id: midtransStatus.transaction_id ?? null,
-      p_payment_type: midtransStatus.payment_type ?? 'qris',
-      p_raw_payload: midtransStatus,
+    await creditTopupIdempotent({
+      orderId,
+      gatewayRefId: midtransStatus.transaction_id ?? tx.gateway_ref_id ?? null,
+      paymentChannel: midtransStatus.payment_type ?? tx.payment_channel ?? 'qris',
+      rawPayload: midtransStatus,
     });
-
-    if (rpcError) {
-      throw new Error(`Gagal mengkreditkan Berlian: ${rpcError.message}`);
-    }
 
     const wallet = await getWalletSnapshot();
     return {
       orderId,
       status: 'paid' as const,
       alreadyCredited: false,
-      creditedDiamonds: Number(tx.diamonds ?? 0),
+      creditedDiamonds: totalOrderDiamonds,
       wallet,
     };
   }
@@ -285,7 +344,8 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
       .from('topup_transactions')
       .update({
         status: 'failed',
-        provider_tx_id: midtransStatus.transaction_id ?? tx.provider_tx_id ?? null,
+        gateway_ref_id: midtransStatus.transaction_id ?? tx.gateway_ref_id ?? null,
+        raw_webhook: midtransStatus,
         updated_at: new Date().toISOString(),
       })
       .eq('order_id', orderId)

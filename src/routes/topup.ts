@@ -10,7 +10,6 @@ import type { CreateTopupInput } from '../types/topup.js';
 
 export const topupRoutes = new Hono<AppEnv>();
 
-// Publik: daftar paket top-up Berlian aktif
 topupRoutes.get('/packages', async (c) => {
   try {
     const result = await getActiveTopupPackages();
@@ -23,7 +22,6 @@ topupRoutes.get('/packages', async (c) => {
   }
 });
 
-// Terproteksi JWT: buat transaksi QRIS top-up Berlian baru
 topupRoutes.post('/create', requireAuth, async (c) => {
   const user = c.get('user');
   let body: CreateTopupInput;
@@ -36,7 +34,15 @@ topupRoutes.post('/create', requireAuth, async (c) => {
 
   try {
     const order = await createTopupOrder(user, body);
-    return c.json({ ok: true, order });
+    const resolvedPaymentUrl = order.redirectUrl || order.qrUrl || null;
+    return c.json({
+      ok: true,
+      order,
+      orderId: order.orderId,
+      snapToken: order.snapToken,
+      redirectUrl: order.redirectUrl,
+      paymentUrl: resolvedPaymentUrl,
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Gagal membuat checkout top-up';
     const status = message.includes('tidak ditemukan') || message.includes('wajib') ? 400 : 500;
@@ -44,7 +50,6 @@ topupRoutes.post('/create', requireAuth, async (c) => {
   }
 });
 
-// Terproteksi JWT: sinkronisasi manual status pembayaran & saldo Berlian
 topupRoutes.post('/sync', requireAuth, async (c) => {
   const user = c.get('user');
   let orderId = c.req.query('orderId') || '';
@@ -54,7 +59,7 @@ topupRoutes.post('/sync', requireAuth, async (c) => {
       const body = await c.req.json<{ orderId?: string }>();
       orderId = body.orderId || '';
     } catch {
-      // Abaikan jika body kosong dan orderId dikirim lewat query
+      // Abaikan jika body kosong
     }
   }
 
