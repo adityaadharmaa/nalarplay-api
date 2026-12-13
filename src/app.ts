@@ -1,9 +1,9 @@
-
 import { Hono } from 'hono';
 import { logger } from 'hono/logger';
 import { createAppCors } from './middleware/cors.js';
 import { healthRoutes } from './routes/health.js';
 import { webhookRoutes } from './routes/webhooks.js';
+import { topupRoutes } from './routes/topup.js';
 
 export const app = new Hono();
 
@@ -20,6 +20,7 @@ app.get('/', (c) => {
 
 app.route('/health', healthRoutes);
 app.route('/webhooks', webhookRoutes);
+app.route('/topup', topupRoutes);
 
 app.notFound((c) => {
   return c.json({ ok: false, error: 'Endpoint tidak ditemukan' }, 404);
