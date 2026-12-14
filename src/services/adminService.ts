@@ -1,5 +1,5 @@
 import { getSupabaseAdmin } from '../lib/supabase.js';
-import { getOrLoadCached, invalidateCache } from '../lib/ttlCache.js';
+import { invalidateCache } from '../lib/ttlCache.js';
 import { DeveloperHttpError, mapDeveloperApplicationRow } from './developerService.js';
 import type { AdminDeveloperApplicationItem } from '../types/developer.js';
 
@@ -40,7 +40,108 @@ export interface AdminGameItem {
   updatedAt: string | null;
 }
 
-async function checkAdminEmailInDb(normalizedEmail: string): Promise<boolean> {
+// ============================================================================
+// IN-MEMORY TTL CACHES & IN-FLIGHT DEDUPLICATION
+// ============================================================================
+
+const ADMIN_STATUS_TTL_MS = 5 * 60 * 1000; // 5 menit
+const PLAYERS_LIST_TTL_MS = 20 * 1000; // 20 detik
+const GAMES_LIST_TTL_MS = 25 * 1000; // 25 detik
+const DEV_APPS_LIST_TTL_MS = 20 * 1000; // 20 detik
+const GAMES_SCHEMA_TTL_MS = 10 * 60 * 1000; // 10 menit
+
+interface TimedEntry<T> {
+  value: T;
+  expiresAt: number;
+}
+
+const adminEmailCache = new Map<string, TimedEntry<boolean>>();
+const adminEmailInFlight = new Map<string, Promise<boolean>>();
+
+let playersBaseCache: TimedEntry<{
+  summary: {
+    total: number;
+    google: number;
+    guest: number;
+    vip: number;
+    banned: number;
+  };
+  players: AdminPlayerItem[];
+}> | null = null;
+let playersBaseInFlight: Promise<{
+  summary: {
+    total: number;
+    google: number;
+    guest: number;
+    vip: number;
+    banned: number;
+  };
+  players: AdminPlayerItem[];
+}> | null = null;
+
+let gamesListCache: TimedEntry<{
+  total: number;
+  games: AdminGameItem[];
+}> | null = null;
+let gamesListInFlight: Promise<{
+  total: number;
+  games: AdminGameItem[];
+}> | null = null;
+
+const devAppsCache = new Map<
+  string,
+  TimedEntry<{
+    status: 'pending' | 'approved' | 'rejected' | 'all';
+    total: number;
+    applications: AdminDeveloperApplicationItem[];
+  }>
+>();
+const devAppsInFlight = new Map<
+  string,
+  Promise<{
+    status: 'pending' | 'approved' | 'rejected' | 'all';
+    total: number;
+    applications: AdminDeveloperApplicationItem[];
+  }>
+>();
+
+interface GamesColumnSchema {
+  sortCol: 'sort_order' | 'order_index' | 'display_order' | null;
+  coverCol: 'cover_url' | 'thumbnail_url' | 'image_url' | null;
+  hasStatusCol: boolean;
+  hasIsPublishedCol: boolean;
+  hasCategoryCol: boolean;
+  hasDescriptionCol: boolean;
+}
+let gamesSchemaCache: TimedEntry<GamesColumnSchema> | null = null;
+
+export function invalidateAdminPlayersCache(targetPlayerId?: string): void {
+  playersBaseCache = null;
+  playersBaseInFlight = null;
+  if (targetPlayerId) {
+    invalidateCache(`auth:session:${targetPlayerId}`);
+  }
+}
+
+export function invalidateAdminGamesCache(): void {
+  gamesListCache = null;
+  gamesListInFlight = null;
+}
+
+export function invalidateAdminDevAppsCache(): void {
+  devAppsCache.clear();
+  devAppsInFlight.clear();
+}
+
+export function invalidateAdminRoleCache(email?: string): void {
+  if (email) {
+    adminEmailCache.delete(email.trim().toLowerCase());
+  } else {
+    adminEmailCache.clear();
+  }
+}
+
+async function queryAdminEmailActive(normalizedEmail: string): Promise<boolean> {
   const supabase = getSupabaseAdmin();
   const { data, error } = await supabase
     .from('admin_users')
@@ -64,12 +165,34 @@ export async function isAdminUser(
   email?: string | null,
   fallbackUserId?: string | null
 ): Promise<boolean> {
+  const now = Date.now();
   const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
 
   if (cleanEmail) {
-    return getOrLoadCached<boolean>(`admin:check:email:${cleanEmail}`, 60_000, () =>
-      checkAdminEmailInDb(cleanEmail)
-    );
+    const cached = adminEmailCache.get(cleanEmail);
+    if (cached && cached.expiresAt > now) {
+      return cached.value;
+    }
+
+    const existingPromise = adminEmailInFlight.get(cleanEmail);
+    if (existingPromise) {
+      return existingPromise;
+    }
+
+    const loader = queryAdminEmailActive(cleanEmail)
+      .then((isAdmin) => {
+        adminEmailCache.set(cleanEmail, {
+          value: isAdmin,
+          expiresAt: Date.now() + ADMIN_STATUS_TTL_MS,
+        });
+        return isAdmin;
+      })
+      .finally(() => {
+        adminEmailInFlight.delete(cleanEmail);
+      });
+
+    adminEmailInFlight.set(cleanEmail, loader);
+    return loader;
   }
 
   const cleanUserId = typeof fallbackUserId === 'string' ? fallbackUserId.trim() : '';
@@ -77,54 +200,33 @@ export async function isAdminUser(
     return false;
   }
 
-  return getOrLoadCached<boolean>(`admin:check:uid:${cleanUserId}`, 60_000, async () => {
-    const supabase = getSupabaseAdmin();
-    const { data: prof } = await supabase
-      .from('profiles')
-      .select('email')
-      .eq('id', cleanUserId)
-      .maybeSingle();
+  const supabase = getSupabaseAdmin();
+  const { data: prof } = await supabase
+    .from('profiles')
+    .select('email')
+    .eq('id', cleanUserId)
+    .maybeSingle();
 
-    let resolvedEmail = typeof prof?.email === 'string' ? prof.email.trim().toLowerCase() : '';
+  const resolvedEmail =
+    typeof prof?.email === 'string' ? prof.email.trim().toLowerCase() : '';
+  if (!resolvedEmail) {
+    return false;
+  }
 
-    if (!resolvedEmail) {
-      const { data: authData } = await supabase.auth.admin.getUserById(cleanUserId);
-      resolvedEmail =
-        typeof authData?.user?.email === 'string'
-          ? authData.user.email.trim().toLowerCase()
-          : '';
-    }
-
-    if (!resolvedEmail) {
-      return false;
-    }
-
-    return checkAdminEmailInDb(resolvedEmail);
-  });
+  return isAdminUser(resolvedEmail);
 }
 
 // ============================================================================
 // MODERASI PENGAJUAN DEVELOPER
 // ============================================================================
 
-export async function listDeveloperApplicationsForAdmin(rawStatus?: string): Promise<{
+async function loadDeveloperApplicationsFromDb(
+  normalized: 'pending' | 'approved' | 'rejected' | 'all'
+): Promise<{
   status: 'pending' | 'approved' | 'rejected' | 'all';
   total: number;
   applications: AdminDeveloperApplicationItem[];
 }> {
-  const normalized = (rawStatus || 'all').trim().toLowerCase();
-  if (
-    normalized !== 'pending' &&
-    normalized !== 'approved' &&
-    normalized !== 'rejected' &&
-    normalized !== 'all'
-  ) {
-    throw new DeveloperHttpError(
-      400,
-      'Parameter status tidak valid. Gunakan pending, approved, rejected, atau all.'
-    );
-  }
-
   const supabase = getSupabaseAdmin();
   let query = supabase
     .from('developer_applications')
@@ -156,22 +258,25 @@ export async function listDeveloperApplicationsForAdmin(rawStatus?: string): Pro
   if (userIds.length > 0) {
     const { data: profiles } = await supabase
       .from('profiles')
-      .select('*')
+      .select('id, username, full_name, email')
       .in('id', userIds);
 
     if (Array.isArray(profiles)) {
       for (const p of profiles as Array<Record<string, unknown>>) {
         const uid = String(p.id ?? '');
         if (!uid) continue;
-        const username = p.username ? String(p.username) : null;
-        const fullNameRaw = p.full_name ?? p.display_name ?? p.name ?? null;
-        const fullName = fullNameRaw ? String(fullNameRaw) : null;
-        const email = p.email ? String(p.email) : null;
-        profileMap.set(uid, { username, fullName, email });
+        profileMap.set(uid, {
+          username: p.username ? String(p.username) : null,
+          fullName: p.full_name ? String(p.full_name) : null,
+          email: p.email ? String(p.email) : null,
+        });
       }
     }
 
-    const missingEmailIds = userIds.filter((uid) => !profileMap.get(uid)?.email).slice(0, 50);
+    const missingEmailIds = userIds
+      .filter((uid) => !profileMap.get(uid)?.email)
+      .slice(0, 25);
+
     if (missingEmailIds.length > 0) {
       await Promise.all(
         missingEmailIds.map(async (uid) => {
@@ -187,7 +292,7 @@ export async function listDeveloperApplicationsForAdmin(rawStatus?: string): Pro
               profileMap.set(uid, { ...existing, email: authEmail });
             }
           } catch {
-            // Abaikan jika auth admin lookup gagal
+            // Abaikan jika lookup auth gagal
           }
         })
       );
@@ -224,6 +329,51 @@ export async function listDeveloperApplicationsForAdmin(rawStatus?: string): Pro
   };
 }
 
+export async function listDeveloperApplicationsForAdmin(rawStatus?: string): Promise<{
+  status: 'pending' | 'approved' | 'rejected' | 'all';
+  total: number;
+  applications: AdminDeveloperApplicationItem[];
+}> {
+  const normalized = (rawStatus || 'all').trim().toLowerCase();
+  if (
+    normalized !== 'pending' &&
+    normalized !== 'approved' &&
+    normalized !== 'rejected' &&
+    normalized !== 'all'
+  ) {
+    throw new DeveloperHttpError(
+      400,
+      'Parameter status tidak valid. Gunakan pending, approved, rejected, atau all.'
+    );
+  }
+
+  const now = Date.now();
+  const cached = devAppsCache.get(normalized);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
+
+  const existing = devAppsInFlight.get(normalized);
+  if (existing) {
+    return existing;
+  }
+
+  const loader = loadDeveloperApplicationsFromDb(normalized)
+    .then((result) => {
+      devAppsCache.set(normalized, {
+        value: result,
+        expiresAt: Date.now() + DEV_APPS_LIST_TTL_MS,
+      });
+      return result;
+    })
+    .finally(() => {
+      devAppsInFlight.delete(normalized);
+    });
+
+  devAppsInFlight.set(normalized, loader);
+  return loader;
+}
+
 export async function reviewDeveloperApplication(params: {
   applicationId: string;
   adminUserId: string;
@@ -253,7 +403,7 @@ export async function reviewDeveloperApplication(params: {
   const supabase = getSupabaseAdmin();
   const { data: existing, error: fetchError } = await supabase
     .from('developer_applications')
-    .select('*')
+    .select('id, user_id')
     .eq('id', applicationId)
     .maybeSingle();
 
@@ -268,48 +418,53 @@ export async function reviewDeveloperApplication(params: {
     throw new DeveloperHttpError(404, 'Data pengajuan developer tidak ditemukan.');
   }
 
+  const applicantUserId = String((existing as Record<string, unknown>).user_id ?? '');
   const nextStatus = params.action === 'approve' ? 'approved' : 'rejected';
   const nowIso = new Date().toISOString();
 
-  const { data: updatedRow, error: updateError } = await supabase
-    .from('developer_applications')
-    .update({
-      status: nextStatus,
-      reviewed_by: params.adminUserId,
-      reviewed_at: nowIso,
-      admin_note: cleanNote || null,
-    })
-    .eq('id', applicationId)
-    .select('*')
-    .single();
+  // Jalankan update status aplikasi & update role profil secara paralel
+  const [updateAppRes, roleUpdateRes] = await Promise.all([
+    supabase
+      .from('developer_applications')
+      .update({
+        status: nextStatus,
+        reviewed_by: params.adminUserId,
+        reviewed_at: nowIso,
+        admin_note: cleanNote || null,
+      })
+      .eq('id', applicationId)
+      .select('*')
+      .single(),
+    params.action === 'approve' && applicantUserId
+      ? supabase
+          .from('profiles')
+          .update({ role: 'developer' })
+          .eq('id', applicantUserId)
+      : Promise.resolve({ error: null }),
+  ]);
 
-  if (updateError || !updatedRow) {
+  if (updateAppRes.error || !updateAppRes.data) {
     throw new DeveloperHttpError(
       500,
-      `Gagal memperbarui status pengajuan developer: ${updateError?.message || 'unknown error'}`
+      `Gagal memperbarui status pengajuan developer: ${updateAppRes.error?.message || 'unknown error'}`
     );
   }
 
-  const applicantUserId = String((existing as Record<string, unknown>).user_id ?? '');
-
-  if (params.action === 'approve' && applicantUserId) {
-    const { error: roleError } = await supabase
-      .from('profiles')
-      .update({ role: 'developer' })
-      .eq('id', applicantUserId);
-
-    if (roleError) {
-      throw new DeveloperHttpError(
-        500,
-        `Pengajuan disetujui tetapi gagal mengubah profiles.role menjadi developer: ${roleError.message}`
-      );
-    }
+  if (roleUpdateRes.error) {
+    throw new DeveloperHttpError(
+      500,
+      `Pengajuan disetujui tetapi gagal mengubah profiles.role menjadi developer: ${roleUpdateRes.error.message}`
+    );
   }
 
-  invalidateCache('admin:check:');
+  invalidateAdminDevAppsCache();
+  if (params.action === 'approve' && applicantUserId) {
+    invalidateAdminPlayersCache(applicantUserId);
+  }
+
   return {
     action: params.action,
-    application: mapDeveloperApplicationRow(updatedRow as Record<string, unknown>),
+    application: mapDeveloperApplicationRow(updateAppRes.data as Record<string, unknown>),
   };
 }
 
@@ -367,20 +522,7 @@ function mapProfileRowToAdminPlayer(
   };
 }
 
-export async function listPlayersForAdmin(params?: {
-  search?: string;
-  filter?: string;
-}): Promise<{
-  total: number;
-  summary: {
-    total: number;
-    google: number;
-    guest: number;
-    vip: number;
-    banned: number;
-  };
-  players: AdminPlayerItem[];
-}> {
+async function loadPlayersBaseFromDb() {
   const supabase = getSupabaseAdmin();
 
   const [profilesRes, authUsersRes] = await Promise.all([
@@ -431,10 +573,58 @@ export async function listPlayersForAdmin(params?: {
     banned: allPlayers.filter((p) => p.isBanned).length,
   };
 
+  return { summary, players: allPlayers };
+}
+
+export async function listPlayersForAdmin(params?: {
+  search?: string;
+  filter?: string;
+}): Promise<{
+  total: number;
+  summary: {
+    total: number;
+    google: number;
+    guest: number;
+    vip: number;
+    banned: number;
+  };
+  players: AdminPlayerItem[];
+}> {
+  const now = Date.now();
+  let baseData: {
+    summary: {
+      total: number;
+      google: number;
+      guest: number;
+      vip: number;
+      banned: number;
+    };
+    players: AdminPlayerItem[];
+  };
+
+  if (playersBaseCache && playersBaseCache.expiresAt > now) {
+    baseData = playersBaseCache.value;
+  } else {
+    if (!playersBaseInFlight) {
+      playersBaseInFlight = loadPlayersBaseFromDb()
+        .then((res) => {
+          playersBaseCache = {
+            value: res,
+            expiresAt: Date.now() + PLAYERS_LIST_TTL_MS,
+          };
+          return res;
+        })
+        .finally(() => {
+          playersBaseInFlight = null;
+        });
+    }
+    baseData = await playersBaseInFlight;
+  }
+
   const searchTerm = (params?.search || '').trim().toLowerCase();
   const filterMode = (params?.filter || 'all').trim().toLowerCase();
 
-  const filteredPlayers = allPlayers.filter((p) => {
+  const filteredPlayers = baseData.players.filter((p) => {
     if (filterMode === 'google' && p.isGuest) return false;
     if ((filterMode === 'guest' || filterMode === 'tamu') && !p.isGuest) return false;
     if (filterMode === 'vip' && !p.isVip) return false;
@@ -452,7 +642,7 @@ export async function listPlayersForAdmin(params?: {
 
   return {
     total: filteredPlayers.length,
-    summary,
+    summary: baseData.summary,
     players: filteredPlayers,
   };
 }
@@ -550,9 +740,13 @@ export async function updatePlayerForAdmin(params: {
     throw new DeveloperHttpError(404, 'Data pemain tidak ditemukan.');
   }
 
-  // Invalidasi cache sesi & status ban/admin agar perubahan berlaku instan
-  invalidateCache('auth:session:');
-  invalidateCache('admin:check:');
+  // Invalidasi cache spesifik pemain target tanpa menghapus cache sesi Admin
+  invalidateAdminPlayersCache(playerId);
+  if (params.role !== undefined) {
+    invalidateAdminRoleCache(
+      typeof updated.email === 'string' ? updated.email : undefined
+    );
+  }
 
   return mapProfileRowToAdminPlayer(updated as Record<string, unknown>);
 }
@@ -575,32 +769,62 @@ export async function deletePlayerForAdmin(params: {
 
   const supabase = getSupabaseAdmin();
 
-  // Cek apakah target adalah akun admin aktif
-  const targetIsAdmin = await isAdminUser(null, playerId);
-  if (targetIsAdmin) {
-    throw new DeveloperHttpError(
-      400,
-      'Akun yang terdaftar sebagai Admin aktif tidak dapat dihapus.'
-    );
-  }
-
-  const { error: profileDelError } = await supabase
+  // 1x query minimal profiles (id, email) untuk cek tipe akun & proteksi admin
+  const { data: targetProfile, error: lookupError } = await supabase
     .from('profiles')
-    .delete()
-    .eq('id', playerId);
+    .select('id, email')
+    .eq('id', playerId)
+    .maybeSingle();
 
-  if (profileDelError) {
+  if (lookupError) {
     throw new DeveloperHttpError(
       500,
-      `Gagal menghapus profil pemain: ${profileDelError.message}`
+      `Gagal memeriksa profil pemain: ${lookupError.message}`
     );
   }
 
-  // Hapus akun di Supabase Auth (abaikan jika user auth sudah tidak ada)
-  await supabase.auth.admin.deleteUser(playerId).catch(() => null);
+  const targetEmail =
+    typeof targetProfile?.email === 'string' && targetProfile.email.trim().length > 0
+      ? targetProfile.email.trim().toLowerCase()
+      : null;
 
-  invalidateCache('auth:session:');
-  invalidateCache('admin:check:');
+  if (targetEmail) {
+    const targetIsAdmin = await isAdminUser(targetEmail);
+    if (targetIsAdmin) {
+      throw new DeveloperHttpError(
+        400,
+        'Akun yang terdaftar sebagai Admin aktif tidak dapat dihapus.'
+      );
+    }
+  }
+
+  // Bersihkan seluruh tabel relasi secara paralel tanpa waterfall
+  await Promise.allSettled([
+    supabase.from('developer_applications').delete().eq('user_id', playerId),
+    supabase.from('developer_submissions').delete().eq('user_id', playerId),
+    supabase.from('user_notifications').delete().eq('user_id', playerId),
+    supabase.from('topup_transactions').delete().eq('user_id', playerId),
+    supabase.from('server_donations').delete().eq('user_id', playerId),
+  ]);
+
+  // Akun tamu (!targetEmail): lewati auth.admin.deleteUser agar hemat 2 round-trip HTTP.
+  // Akun Google/ber-email: jalankan delete(profiles) dan auth.admin.deleteUser secara paralel.
+  const [profileDelRes] = await Promise.all([
+    supabase.from('profiles').delete().eq('id', playerId),
+    targetEmail
+      ? supabase.auth.admin.deleteUser(playerId).catch(() => null)
+      : Promise.resolve(null),
+  ]);
+
+  if (profileDelRes.error) {
+    throw new DeveloperHttpError(
+      500,
+      `Gagal menghapus profil pemain: ${profileDelRes.error.message}`
+    );
+  }
+
+  invalidateAdminPlayersCache(playerId);
+  invalidateAdminDevAppsCache();
 
   return { deletedId: playerId };
 }
@@ -609,61 +833,58 @@ export async function deletePlayerForAdmin(params: {
 // MANAJEMEN GAME KATALOG (GAMES VIA SERVICE_ROLE)
 // ============================================================================
 
-interface GamesColumnSchema {
-  sortCol: 'sort_order' | 'order_index' | 'display_order' | null;
-  coverCol: 'cover_url' | 'thumbnail_url' | 'image_url' | null;
-  hasStatusCol: boolean;
-  hasIsPublishedCol: boolean;
-  hasCategoryCol: boolean;
-  hasDescriptionCol: boolean;
-}
-
 async function detectGamesSchema(): Promise<GamesColumnSchema> {
-  return getOrLoadCached<GamesColumnSchema>('admin:games:schema', 300_000, async () => {
-    const supabase = getSupabaseAdmin();
-    const { data } = await supabase.from('games').select('*').limit(1);
-    const sample =
-      Array.isArray(data) && data.length > 0
-        ? (data[0] as Record<string, unknown>)
-        : null;
+  const now = Date.now();
+  if (gamesSchemaCache && gamesSchemaCache.expiresAt > now) {
+    return gamesSchemaCache.value;
+  }
 
-    if (!sample) {
-      return {
-        sortCol: 'sort_order',
-        coverCol: 'cover_url',
-        hasStatusCol: true,
-        hasIsPublishedCol: false,
-        hasCategoryCol: true,
-        hasDescriptionCol: true,
-      };
-    }
+  const supabase = getSupabaseAdmin();
+  const { data } = await supabase.from('games').select('*').limit(1);
+  const sample =
+    Array.isArray(data) && data.length > 0
+      ? (data[0] as Record<string, unknown>)
+      : null;
 
+  let resolved: GamesColumnSchema;
+  if (!sample) {
+    resolved = {
+      sortCol: 'sort_order',
+      coverCol: 'cover_url',
+      hasStatusCol: true,
+      hasIsPublishedCol: false,
+      hasCategoryCol: true,
+      hasDescriptionCol: true,
+    };
+  } else {
     const keys = new Set(Object.keys(sample));
-    const sortCol = keys.has('sort_order')
-      ? 'sort_order'
-      : keys.has('order_index')
-        ? 'order_index'
-        : keys.has('display_order')
-          ? 'display_order'
-          : null;
-
-    const coverCol = keys.has('cover_url')
-      ? 'cover_url'
-      : keys.has('thumbnail_url')
-        ? 'thumbnail_url'
-        : keys.has('image_url')
-          ? 'image_url'
-          : null;
-
-    return {
-      sortCol,
-      coverCol,
+    resolved = {
+      sortCol: keys.has('sort_order')
+        ? 'sort_order'
+        : keys.has('order_index')
+          ? 'order_index'
+          : keys.has('display_order')
+            ? 'display_order'
+            : null,
+      coverCol: keys.has('cover_url')
+        ? 'cover_url'
+        : keys.has('thumbnail_url')
+          ? 'thumbnail_url'
+          : keys.has('image_url')
+            ? 'image_url'
+            : null,
       hasStatusCol: keys.has('status'),
       hasIsPublishedCol: keys.has('is_published'),
       hasCategoryCol: keys.has('category'),
       hasDescriptionCol: keys.has('description'),
     };
-  });
+  }
+
+  gamesSchemaCache = {
+    value: resolved,
+    expiresAt: now + GAMES_SCHEMA_TTL_MS,
+  };
+  return resolved;
 }
 
 function normalizeGameStatus(
@@ -725,7 +946,7 @@ function mapGameRowToAdminItem(row: Record<string, unknown>): AdminGameItem {
   };
 }
 
-export async function listGamesForAdmin(): Promise<{
+async function loadGamesFromDb(): Promise<{
   total: number;
   games: AdminGameItem[];
 }> {
@@ -743,6 +964,33 @@ export async function listGamesForAdmin(): Promise<{
   }
 
   const rows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+  if (rows.length > 0 && !gamesSchemaCache) {
+    const keys = new Set(Object.keys(rows[0]));
+    gamesSchemaCache = {
+      value: {
+        sortCol: keys.has('sort_order')
+          ? 'sort_order'
+          : keys.has('order_index')
+            ? 'order_index'
+            : keys.has('display_order')
+              ? 'display_order'
+              : null,
+        coverCol: keys.has('cover_url')
+          ? 'cover_url'
+          : keys.has('thumbnail_url')
+            ? 'thumbnail_url'
+            : keys.has('image_url')
+              ? 'image_url'
+              : null,
+        hasStatusCol: keys.has('status'),
+        hasIsPublishedCol: keys.has('is_published'),
+        hasCategoryCol: keys.has('category'),
+        hasDescriptionCol: keys.has('description'),
+      },
+      expiresAt: Date.now() + GAMES_SCHEMA_TTL_MS,
+    };
+  }
+
   const games = rows
     .map(mapGameRowToAdminItem)
     .sort((a, b) => a.sortOrder - b.sortOrder);
@@ -751,6 +999,32 @@ export async function listGamesForAdmin(): Promise<{
     total: games.length,
     games,
   };
+}
+
+export async function listGamesForAdmin(): Promise<{
+  total: number;
+  games: AdminGameItem[];
+}> {
+  const now = Date.now();
+  if (gamesListCache && gamesListCache.expiresAt > now) {
+    return gamesListCache.value;
+  }
+
+  if (!gamesListInFlight) {
+    gamesListInFlight = loadGamesFromDb()
+      .then((res) => {
+        gamesListCache = {
+          value: res,
+          expiresAt: Date.now() + GAMES_LIST_TTL_MS,
+        };
+        return res;
+      })
+      .finally(() => {
+        gamesListInFlight = null;
+      });
+  }
+
+  return gamesListInFlight;
 }
 
 export async function createGameForAdmin(input: {
@@ -797,24 +1071,12 @@ export async function createGameForAdmin(input: {
     slug,
   };
 
-  if (schema.hasStatusCol) {
-    insertPayload.status = status;
-  }
-  if (schema.hasIsPublishedCol) {
-    insertPayload.is_published = status === 'published';
-  }
-  if (schema.hasCategoryCol) {
-    insertPayload.category = category;
-  }
-  if (schema.sortCol) {
-    insertPayload[schema.sortCol] = sortOrder;
-  }
-  if (schema.hasDescriptionCol) {
-    insertPayload.description = description;
-  }
-  if (schema.coverCol && coverUrl !== null) {
-    insertPayload[schema.coverCol] = coverUrl;
-  }
+  if (schema.hasStatusCol) insertPayload.status = status;
+  if (schema.hasIsPublishedCol) insertPayload.is_published = status === 'published';
+  if (schema.hasCategoryCol) insertPayload.category = category;
+  if (schema.sortCol) insertPayload[schema.sortCol] = sortOrder;
+  if (schema.hasDescriptionCol) insertPayload.description = description;
+  if (schema.coverCol && coverUrl !== null) insertPayload[schema.coverCol] = coverUrl;
 
   const supabase = getSupabaseAdmin();
   const { data: created, error } = await supabase
@@ -830,6 +1092,7 @@ export async function createGameForAdmin(input: {
     );
   }
 
+  invalidateAdminGamesCache();
   return mapGameRowToAdminItem(created as Record<string, unknown>);
 }
 
@@ -876,12 +1139,8 @@ export async function updateGameForAdmin(
 
   if (input.status !== undefined) {
     const status = normalizeGameStatus(input.status);
-    if (schema.hasStatusCol) {
-      updatePayload.status = status;
-    }
-    if (schema.hasIsPublishedCol) {
-      updatePayload.is_published = status === 'published';
-    }
+    if (schema.hasStatusCol) updatePayload.status = status;
+    if (schema.hasIsPublishedCol) updatePayload.is_published = status === 'published';
   }
 
   if (input.category !== undefined && schema.hasCategoryCol) {
@@ -930,6 +1189,7 @@ export async function updateGameForAdmin(
     throw new DeveloperHttpError(404, 'Data game tidak ditemukan.');
   }
 
+  invalidateAdminGamesCache();
   return mapGameRowToAdminItem(updated as Record<string, unknown>);
 }
 
@@ -949,6 +1209,7 @@ export async function deleteGameForAdmin(gameId: string): Promise<{ deletedId: s
     );
   }
 
+  invalidateAdminGamesCache();
   return { deletedId: cleanId };
 }
 

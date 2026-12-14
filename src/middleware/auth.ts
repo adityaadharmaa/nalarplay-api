@@ -98,7 +98,7 @@ async function resolveUserAndBanStatus(token: string): Promise<VerifiedSessionCa
       user: localUser,
       isBanned: Boolean(profile?.is_banned),
     };
-    return setCached(cacheKey, sessionData, 45_000);
+    return setCached(cacheKey, sessionData, 300_000);
   }
 
   const { data, error } = await supabase.auth.getUser(token);
@@ -117,7 +117,7 @@ async function resolveUserAndBanStatus(token: string): Promise<VerifiedSessionCa
     isBanned: Boolean(profile?.is_banned),
   };
 
-  return setCached(cacheKey, sessionData, 45_000);
+  return setCached(cacheKey, sessionData, 300_000);
 }
 
 function extractBearerToken(c: Context<AppEnv>): string | null {
