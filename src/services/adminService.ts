@@ -1275,3 +1275,428 @@ export async function createGameCoverSignedUploadUrl(input: {
     expiresIn: 3600,
   };
 }
+
+// ============================================================================
+// KONFIGURASI CROWDFUNDING DONASI SERVER (ADMIN VIA SERVICE_ROLE)
+// ============================================================================
+
+export interface AdminDonationMilestoneItem {
+  amount: number;
+  label: string;
+  reached: boolean;
+}
+
+export interface AdminDonationConfigResult {
+  title: string;
+  description: string;
+  currentAmount: number;
+  targetAmount: number;
+  supporterCount: number;
+  percentage: number;
+  minAmount: number;
+  bonusRatePer1000: number;
+  presets: number[];
+  milestones: AdminDonationMilestoneItem[];
+}
+
+export interface SaveAdminDonationConfigInput {
+  currentAmount?: unknown;
+  current_amount?: unknown;
+  supporterCount?: unknown;
+  supporter_count?: unknown;
+  targetAmount?: unknown;
+  target_amount?: unknown;
+  milestones?: unknown;
+  title?: unknown;
+  description?: unknown;
+  minAmount?: unknown;
+  min_amount?: unknown;
+  bonusRatePer1000?: unknown;
+  bonus_rate_per_1000?: unknown;
+  presets?: unknown;
+}
+
+const DEFAULT_DONATION_TITLE = 'Dukung Biaya Server & Infrastruktur NalarPlay';
+const DEFAULT_DONATION_DESCRIPTION =
+  'Bantu operasional server cloud, database, dan bandwidth agar NalarPlay tetap gratis diakses.';
+const DEFAULT_DONATION_PRESETS = [5000, 10000, 25000, 50000];
+const DEFAULT_DONATION_MILESTONES: Array<{ amount: number; label: string }> = [
+  { amount: 250000, label: 'Server Hosting & Domain' },
+  { amount: 600000, label: 'Upgrade Database & CDN' },
+  { amount: 1000000, label: 'Server Multiplayer Realtime' },
+];
+
+function parseNonNegIntField(raw: unknown, fieldLabel: string): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) {
+    throw new DeveloperHttpError(
+      400,
+      `Field ${fieldLabel} wajib berupa angka bulat >= 0.`
+    );
+  }
+  return Math.floor(num);
+}
+
+function normalizeStoredMilestones(
+  raw: unknown,
+  currentAmount: number
+): AdminDonationMilestoneItem[] {
+  if (!Array.isArray(raw) || raw.length === 0) {
+    return DEFAULT_DONATION_MILESTONES.map((m) => ({
+      amount: m.amount,
+      label: m.label,
+      reached: currentAmount >= m.amount,
+    }));
+  }
+
+  return raw
+    .map((item) => {
+      const obj = (item ?? {}) as Record<string, unknown>;
+      const amount = Number(obj.amount);
+      const label = typeof obj.label === 'string' ? obj.label.trim() : '';
+      if (!Number.isFinite(amount) || amount < 0 || !label) return null;
+      const cleanAmount = Math.floor(amount);
+      return {
+        amount: cleanAmount,
+        label: label.slice(0, 80),
+        reached: currentAmount >= cleanAmount,
+      };
+    })
+    .filter((m): m is AdminDonationMilestoneItem => m !== null);
+}
+
+export async function saveDonationConfigForAdmin(
+  input: SaveAdminDonationConfigInput
+): Promise<AdminDonationConfigResult> {
+  const supabase = getSupabaseAdmin();
+
+  // Baca state DB & Storage secara paralel agar field opsional & creditedOrderIds tetap terjaga
+  const [dbReadRes, storageReadRes] = await Promise.allSettled([
+    supabase.from('server_crowdfunding').select('*').limit(1),
+    supabase.storage.from('game-assets').download('config/server-crowdfunding.json'),
+  ]);
+
+  let existingDbRow: Record<string, unknown> | null = null;
+  let dbTableAvailable = false;
+
+  if (dbReadRes.status === 'fulfilled') {
+    const { data, error } = dbReadRes.value;
+    if (!error) {
+      dbTableAvailable = true;
+      if (Array.isArray(data) && data.length > 0) {
+        existingDbRow = data[0] as Record<string, unknown>;
+      }
+    }
+  }
+
+  let existingStorageJson: Record<string, unknown> = {};
+  if (
+    storageReadRes.status === 'fulfilled' &&
+    !storageReadRes.value.error &&
+    storageReadRes.value.data
+  ) {
+    try {
+      const rawText = await storageReadRes.value.data.text();
+      const parsed = JSON.parse(rawText);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        existingStorageJson = parsed as Record<string, unknown>;
+      }
+    } catch {
+      existingStorageJson = {};
+    }
+  }
+
+  const baseSource = existingDbRow ?? existingStorageJson;
+
+  // 1. currentAmount
+  const rawCurrent =
+    input.currentAmount !== undefined ? input.currentAmount : input.current_amount;
+  const currentAmount =
+    rawCurrent !== undefined
+      ? parseNonNegIntField(rawCurrent, 'currentAmount')
+      : toSafeNonNegInt(baseSource.current_amount ?? baseSource.currentAmount, 0);
+
+  // 2. supporterCount
+  const rawSupporter =
+    input.supporterCount !== undefined ? input.supporterCount : input.supporter_count;
+  const supporterCount =
+    rawSupporter !== undefined
+      ? parseNonNegIntField(rawSupporter, 'supporterCount')
+      : toSafeNonNegInt(baseSource.supporter_count ?? baseSource.supporterCount, 0);
+
+  // 3. targetAmount (>= 1000)
+  const rawTarget =
+    input.targetAmount !== undefined ? input.targetAmount : input.target_amount;
+  let targetAmount: number;
+  if (rawTarget !== undefined) {
+    const parsedTarget = Number(rawTarget);
+    if (!Number.isFinite(parsedTarget) || parsedTarget < 1000) {
+      throw new DeveloperHttpError(
+        400,
+        'Field targetAmount wajib berupa angka bulat >= 1000.'
+      );
+    }
+    targetAmount = Math.floor(parsedTarget);
+  } else {
+    targetAmount = Math.max(
+      1000,
+      toSafeNonNegInt(baseSource.target_amount ?? baseSource.targetAmount, 1000000)
+    );
+  }
+
+  // 4. title & description (opsional)
+  let title =
+    typeof baseSource.title === 'string' && baseSource.title.trim()
+      ? baseSource.title.trim()
+      : DEFAULT_DONATION_TITLE;
+  if (input.title !== undefined) {
+    const cleanTitle = typeof input.title === 'string' ? input.title.trim() : '';
+    if (cleanTitle.length < 2 || cleanTitle.length > 120) {
+      throw new DeveloperHttpError(
+        400,
+        'Judul crowdfunding (title) wajib 2 hingga 120 karakter.'
+      );
+    }
+    title = cleanTitle;
+  }
+
+  let description =
+    typeof baseSource.description === 'string' && baseSource.description.trim()
+      ? baseSource.description.trim()
+      : DEFAULT_DONATION_DESCRIPTION;
+  if (input.description !== undefined) {
+    const cleanDesc =
+      typeof input.description === 'string' ? input.description.trim() : '';
+    if (cleanDesc.length > 500) {
+      throw new DeveloperHttpError(
+        400,
+        'Deskripsi crowdfunding maksimal 500 karakter.'
+      );
+    }
+    description = cleanDesc;
+  }
+
+  // 5. minAmount, bonusRatePer1000, presets (opsional)
+  const rawMin = input.minAmount !== undefined ? input.minAmount : input.min_amount;
+  let minAmount = Math.max(
+    1000,
+    toSafeNonNegInt(baseSource.min_amount ?? baseSource.minAmount, 2000)
+  );
+  if (rawMin !== undefined) {
+    const parsedMin = Number(rawMin);
+    if (!Number.isFinite(parsedMin) || parsedMin < 1000) {
+      throw new DeveloperHttpError(400, 'Field minAmount wajib >= 1000.');
+    }
+    minAmount = Math.floor(parsedMin);
+  }
+
+  const rawBonusRate =
+    input.bonusRatePer1000 !== undefined
+      ? input.bonusRatePer1000
+      : input.bonus_rate_per_1000;
+  let bonusRatePer1000 = Number(
+    baseSource.bonus_rate_per_1000 ?? baseSource.bonusRatePer1000 ?? 1
+  );
+  if (!Number.isFinite(bonusRatePer1000) || bonusRatePer1000 < 0) {
+    bonusRatePer1000 = 1;
+  }
+  if (rawBonusRate !== undefined) {
+    const parsedRate = Number(rawBonusRate);
+    if (!Number.isFinite(parsedRate) || parsedRate < 0) {
+      throw new DeveloperHttpError(400, 'Field bonusRatePer1000 wajib >= 0.');
+    }
+    bonusRatePer1000 = parsedRate;
+  }
+
+  let presets: number[] = Array.isArray(baseSource.presets)
+    ? (baseSource.presets as unknown[])
+        .map((n) => Math.floor(Number(n)))
+        .filter((n) => Number.isFinite(n) && n >= 1000)
+    : [...DEFAULT_DONATION_PRESETS];
+  if (presets.length === 0) presets = [...DEFAULT_DONATION_PRESETS];
+
+  if (input.presets !== undefined) {
+    if (!Array.isArray(input.presets) || input.presets.length === 0) {
+      throw new DeveloperHttpError(
+        400,
+        'Field presets wajib berupa array nominal Rupiah (>= 1000).'
+      );
+    }
+    const parsedPresets = input.presets
+      .map((n) => Math.floor(Number(n)))
+      .filter((n) => Number.isFinite(n) && n >= 1000);
+    if (parsedPresets.length === 0) {
+      throw new DeveloperHttpError(
+        400,
+        'Minimal terdapat 1 nominal preset valid (>= 1000).'
+      );
+    }
+    presets = parsedPresets.slice(0, 8);
+  }
+
+  // 6. milestones (array objek { amount, label })
+  let milestones: AdminDonationMilestoneItem[];
+  if (input.milestones !== undefined) {
+    if (!Array.isArray(input.milestones) || input.milestones.length === 0) {
+      throw new DeveloperHttpError(
+        400,
+        'Field milestones wajib berupa array berisi objek { amount, label }.'
+      );
+    }
+    const validated: AdminDonationMilestoneItem[] = [];
+    for (let i = 0; i < input.milestones.length; i++) {
+      const rawItem = input.milestones[i];
+      if (!rawItem || typeof rawItem !== 'object') {
+        throw new DeveloperHttpError(
+          400,
+          `Milestone ke-${i + 1} harus berupa objek { amount, label }.`
+        );
+      }
+      const itemObj = rawItem as Record<string, unknown>;
+      const mAmount = Number(itemObj.amount);
+      const mLabel = typeof itemObj.label === 'string' ? itemObj.label.trim() : '';
+      if (!Number.isFinite(mAmount) || mAmount < 0) {
+        throw new DeveloperHttpError(
+          400,
+          `Nominal milestone ke-${i + 1} tidak valid (wajib >= 0).`
+        );
+      }
+      if (!mLabel) {
+        throw new DeveloperHttpError(
+          400,
+          `Label milestone ke-${i + 1} wajib diisi.`
+        );
+      }
+      const cleanAmount = Math.floor(mAmount);
+      validated.push({
+        amount: cleanAmount,
+        label: mLabel.slice(0, 80),
+        reached: currentAmount >= cleanAmount,
+      });
+    }
+    milestones = validated;
+  } else {
+    milestones = normalizeStoredMilestones(baseSource.milestones, currentAmount);
+  }
+
+  const percentage =
+    targetAmount > 0 ? Math.min(100, Math.round((currentAmount / targetAmount) * 100)) : 0;
+
+  const finalConfig: AdminDonationConfigResult = {
+    title,
+    description,
+    currentAmount,
+    targetAmount,
+    supporterCount,
+    percentage,
+    minAmount,
+    bonusRatePer1000,
+    presets,
+    milestones,
+  };
+
+  const nowIso = new Date().toISOString();
+
+  // Pertahankan creditedOrderIds & recentDonations pada Storage JSON agar anti double-credit aman
+  const preservedCreditedIds = Array.isArray(existingStorageJson.creditedOrderIds)
+    ? existingStorageJson.creditedOrderIds.filter((id): id is string => typeof id === 'string')
+    : [];
+
+  const storageDocument: Record<string, unknown> = {
+    ...existingStorageJson,
+    title: finalConfig.title,
+    description: finalConfig.description,
+    currentAmount: finalConfig.currentAmount,
+    targetAmount: finalConfig.targetAmount,
+    supporterCount: finalConfig.supporterCount,
+    percentage: finalConfig.percentage,
+    minAmount: finalConfig.minAmount,
+    bonusRatePer1000: finalConfig.bonusRatePer1000,
+    presets: finalConfig.presets,
+    milestones: finalConfig.milestones,
+    creditedOrderIds: preservedCreditedIds,
+    updatedAt: nowIso,
+  };
+
+  // Siapkan write DB server_crowdfunding
+  const writeDbPromise = (async () => {
+    if (!dbTableAvailable) return;
+
+    const fullPayload: Record<string, unknown> = {
+      title: finalConfig.title,
+      description: finalConfig.description,
+      current_amount: finalConfig.currentAmount,
+      target_amount: finalConfig.targetAmount,
+      supporter_count: finalConfig.supporterCount,
+      min_amount: finalConfig.minAmount,
+      bonus_rate_per_1000: finalConfig.bonusRatePer1000,
+      presets: finalConfig.presets,
+      milestones: finalConfig.milestones,
+      updated_at: nowIso,
+    };
+
+    if (existingDbRow && existingDbRow.id !== undefined && existingDbRow.id !== null) {
+      const existingKeys = new Set(Object.keys(existingDbRow));
+      const filteredUpdate: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(fullPayload)) {
+        if (existingKeys.has(k)) {
+          filteredUpdate[k] = v;
+        }
+      }
+      const { error } = await supabase
+        .from('server_crowdfunding')
+        .update(filteredUpdate)
+        .eq('id', existingDbRow.id);
+
+      if (error) {
+        throw new DeveloperHttpError(
+          500,
+          `Gagal memperbarui tabel server_crowdfunding: ${error.message}`
+        );
+      }
+    } else {
+      const { error } = await supabase
+        .from('server_crowdfunding')
+        .upsert({ id: 'default', ...fullPayload }, { onConflict: 'id' });
+
+      if (error) {
+        throw new DeveloperHttpError(
+          500,
+          `Gagal menyimpan ke tabel server_crowdfunding: ${error.message}`
+        );
+      }
+    }
+  })();
+
+  // Siapkan write Storage game-assets/config/server-crowdfunding.json
+  const writeStoragePromise = (async () => {
+    const { error } = await supabase.storage
+      .from('game-assets')
+      .upload(
+        'config/server-crowdfunding.json',
+        JSON.stringify(storageDocument, null, 2),
+        {
+          contentType: 'application/json',
+          upsert: true,
+          cacheControl: '10',
+        }
+      );
+
+    if (error) {
+      throw new DeveloperHttpError(
+        500,
+        `Gagal memperbarui config/server-crowdfunding.json: ${error.message}`
+      );
+    }
+  })();
+
+  // Jalankan update DB & Storage secara paralel
+  await Promise.all([writeDbPromise, writeStoragePromise]);
+
+  // Invalidasi TTL cache GET /donation/config agar tab Komunitas langsung terbarui
+  for (const cachePrefix of ["donation:","donation:config"]) {
+    invalidateCache(cachePrefix);
+  }
+
+  return finalConfig;
+}

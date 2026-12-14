@@ -12,6 +12,7 @@ import {
   reviewDeveloperApplication,
   updateGameForAdmin,
   updatePlayerForAdmin,
+  saveDonationConfigForAdmin,
 } from '../services/adminService.js';
 import { DeveloperHttpError } from '../services/developerService.js';
 import type { AppEnv } from '../types/hono.js';
@@ -346,3 +347,51 @@ adminRoutes.post('/games/upload-cover-url', async (c) => {
     );
   }
 });
+
+// ============================================================================
+// KONFIGURASI DONASI SERVER (ADMIN)
+// ============================================================================
+
+const handleSaveDonationConfig = async (c: Context<AppEnv>) => {
+  try {
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const config = await saveDonationConfigForAdmin({
+      currentAmount: body.currentAmount,
+      current_amount: body.current_amount,
+      supporterCount: body.supporterCount,
+      supporter_count: body.supporter_count,
+      targetAmount: body.targetAmount,
+      target_amount: body.target_amount,
+      milestones: body.milestones,
+      title: body.title,
+      description: body.description,
+      minAmount: body.minAmount,
+      min_amount: body.min_amount,
+      bonusRatePer1000: body.bonusRatePer1000,
+      bonus_rate_per_1000: body.bonus_rate_per_1000,
+      presets: body.presets,
+    });
+
+    return c.json({
+      ok: true,
+      config,
+    });
+  } catch (err) {
+    if (err instanceof DeveloperHttpError) {
+      return c.json({ ok: false, error: err.message }, err.status);
+    }
+    return c.json(
+      {
+        ok: false,
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Gagal menyimpan konfigurasi donasi server',
+      },
+      500
+    );
+  }
+};
+
+adminRoutes.post('/donation/config', handleSaveDonationConfig);
+adminRoutes.put('/donation/config', handleSaveDonationConfig);
