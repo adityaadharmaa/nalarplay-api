@@ -7,20 +7,15 @@ export const walletRoutes = new Hono<AppEnv>();
 
 walletRoutes.get('/', requireAuth, async (c) => {
   const user = c.get('user');
+  const wallet = await getUserWallet(user.id);
 
-  try {
-    const wallet = await getUserWallet(user.id);
-    return c.json({
-      ok: true,
-      wallet,
-    });
-  } catch (err) {
-    return c.json(
-      {
-        ok: false,
-        error: err instanceof Error ? err.message : 'Gagal memuat saldo dompet',
-      },
-      500
-    );
-  }
+  return c.json({
+    ok: true,
+    wallet: {
+      diamonds: wallet.diamonds,
+      coins: wallet.coins,
+      is_vip: wallet.is_vip,
+    },
+    ...(wallet.fallback ? { fallback: true } : {}),
+  });
 });

@@ -306,13 +306,17 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
   const totalOrderDiamonds = Number(tx.coins_amount ?? 0) + Number(tx.bonus_coins ?? 0);
 
   if (tx.status === 'paid' || tx.status === 'credited') {
-    const wallet = await getUserBalances(targetUserId);
+    const balance = await getUserBalances(targetUserId, { minimumDiamonds: totalOrderDiamonds });
     return {
       orderId,
       status: 'paid' as const,
       alreadyCredited: true,
       creditedDiamonds: totalOrderDiamonds,
-      wallet,
+      wallet: {
+        diamonds: balance.diamonds,
+        coins: balance.coins,
+      },
+      ...(balance.fallback ? { walletFallback: true } : {}),
     };
   }
 
@@ -341,13 +345,17 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
       rawPayload: midtransStatus,
     });
 
-    const wallet = await getUserBalances(targetUserId);
+    const balance = await getUserBalances(targetUserId, { minimumDiamonds: totalOrderDiamonds });
     return {
       orderId,
       status: 'paid' as const,
       alreadyCredited: false,
       creditedDiamonds: totalOrderDiamonds,
-      wallet,
+      wallet: {
+        diamonds: balance.diamonds,
+        coins: balance.coins,
+      },
+      ...(balance.fallback ? { walletFallback: true } : {}),
     };
   }
 
