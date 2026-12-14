@@ -239,6 +239,7 @@ export async function createTopupOrder(
     itemName: `${selected.name} (${totalDiamonds} Berlian)`,
     customerName: resolvedName,
     customerEmail: resolvedEmail || undefined,
+    finishUrl: `https://nalarplay.tech/?topup=finish&order_id=${encodeURIComponent(orderId)}`,
   });
 
   const paymentChannel = checkout.checkoutMode === 'qris' ? 'qris' : 'snap_hybrid';

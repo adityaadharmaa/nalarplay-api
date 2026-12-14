@@ -77,6 +77,7 @@ export interface MidtransChargeParams {
   itemName: string;
   customerName?: string;
   customerEmail?: string;
+  finishUrl?: string;
 }
 
 export interface MidtransChargeResult {
@@ -186,6 +187,13 @@ export async function createMidtransQrisCheckout(
         duration: 15,
         unit: 'minutes',
       },
+      ...(params.finishUrl
+        ? {
+            callbacks: {
+              finish: params.finishUrl,
+            },
+          }
+        : {}),
     }),
   });
 
