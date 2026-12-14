@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { logger } from 'hono/logger';
-import { createAppCors } from './middleware/cors.js';
+import { corsMiddleware } from './middleware/cors.js';
 import { healthRoutes } from './routes/health.js';
 import { webhookRoutes } from './routes/webhooks.js';
 import { topupRoutes } from './routes/topup.js';
@@ -10,9 +10,10 @@ import { developerRoutes } from './routes/developer.js';
 import { adminRoutes } from './routes/admin.js';
 
 export const app = new Hono();
+app.use('*', corsMiddleware);
 
 app.use('*', logger());
-app.use('*', createAppCors());
+app.use('*', corsMiddleware);
 
 app.get('/', (c) => {
   return c.json({
