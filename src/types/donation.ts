@@ -32,3 +32,16 @@ export interface CreateDonationInput {
   donorEmail?: string;
   message?: string;
 }
+
+export interface SyncDonationResult {
+  orderId: string;
+  status: 'paid' | 'pending' | 'expired' | 'failed';
+  alreadyCredited: boolean;
+  amountIdr: number;
+  bonusDiamonds: number;
+  config: DonationConfigData;
+  wallet?: {
+    diamonds: number;
+    coins: number;
+  };
+}

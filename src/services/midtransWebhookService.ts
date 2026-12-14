@@ -1,3 +1,4 @@
+import { processMidtransDonationWebhook } from '../services/donationService.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { normalizeMidtransStatus } from '../lib/midtrans.js';
 import { creditTopupIdempotent } from './topupService.js';
@@ -16,12 +17,15 @@ export async function processMidtransNotification(payload: MidtransNotificationP
   // 1. Routing Donasi Server (Prefix: NP-DON-*)
   if (orderId.startsWith('NP-DON-')) {
     if (state === 'paid') {
-      const { data, error } = await supabase.rpc('credit_server_donation_by_order_id', {
-        p_order_id: orderId,
-        p_transaction_id: payload.transaction_id ?? null,
-        p_payment_type: resolvedChannel,
-        p_raw_payload: payload,
-      });
+      let data: unknown = null;
+      let error: { message: string } | null = null;
+      try {
+        data = await processMidtransDonationWebhook(payload);
+      } catch (err) {
+        error = {
+          message: err instanceof Error ? err.message : 'Gagal memproses webhook donasi',
+        };
+      }
 
       if (!error) {
         return {
