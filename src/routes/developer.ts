@@ -1,10 +1,75 @@
 import { Hono } from 'hono';
 import { requireAuth } from '../middleware/auth.js';
-import { createDeveloperSignedUploadUrl } from '../services/developerService.js';
+import {
+  applyAsDeveloper,
+  createDeveloperSignedUploadUrl,
+  DeveloperHttpError,
+  getDeveloperApplicationStatus,
+} from '../services/developerService.js';
 import type { DeveloperAssetType } from '../types/developer.js';
 import type { AppEnv } from '../types/hono.js';
 
 export const developerRoutes = new Hono<AppEnv>();
+
+developerRoutes.get('/application', requireAuth, async (c) => {
+  try {
+    const user = c.get('user');
+    const result = await getDeveloperApplicationStatus(user.id);
+    return c.json({
+      ok: true,
+      role: result.role,
+      isAdmin: result.isAdmin,
+      application: result.application,
+    });
+  } catch (err) {
+    if (err instanceof DeveloperHttpError) {
+      return c.json({ ok: false, error: err.message }, err.status);
+    }
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal memuat status pengajuan developer',
+      },
+      500
+    );
+  }
+});
+
+developerRoutes.post('/apply', requireAuth, async (c) => {
+  try {
+    const user = c.get('user');
+    const body = (await c.req.json().catch(() => ({}))) as {
+      studioName?: string;
+      portfolioUrl?: string;
+      gameConcept?: string;
+      contactInfo?: string;
+    };
+
+    const application = await applyAsDeveloper({
+      userId: user.id,
+      studioName: typeof body.studioName === 'string' ? body.studioName : '',
+      portfolioUrl: typeof body.portfolioUrl === 'string' ? body.portfolioUrl : undefined,
+      gameConcept: typeof body.gameConcept === 'string' ? body.gameConcept : '',
+      contactInfo: typeof body.contactInfo === 'string' ? body.contactInfo : '',
+    });
+
+    return c.json({
+      ok: true,
+      application,
+    });
+  } catch (err) {
+    if (err instanceof DeveloperHttpError) {
+      return c.json({ ok: false, error: err.message }, err.status);
+    }
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal mengirim pengajuan developer',
+      },
+      500
+    );
+  }
+});
 
 developerRoutes.post('/upload-url', requireAuth, async (c) => {
   try {
@@ -35,9 +100,15 @@ developerRoutes.post('/upload-url', requireAuth, async (c) => {
       ...result,
     });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Gagal membuat Signed Upload URL';
-    const isClientError =
-      message.includes('wajib') || message.includes('Ukuran') || message.includes('valid');
-    return c.json({ ok: false, error: message }, isClientError ? 400 : 500);
+    if (err instanceof DeveloperHttpError) {
+      return c.json({ ok: false, error: err.message }, err.status);
+    }
+    return c.json(
+      {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Gagal membuat Signed Upload URL',
+      },
+      500
+    );
   }
 });
