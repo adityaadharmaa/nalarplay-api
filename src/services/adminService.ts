@@ -1,3 +1,4 @@
+import { getOrLoadCached, invalidateCache } from '../lib/ttlCache.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { DeveloperHttpError, mapDeveloperApplicationRow } from './developerService.js';
 import type { AdminDeveloperApplicationItem } from '../types/developer.js';
@@ -17,6 +18,8 @@ function isAdminRowActive(row: Record<string, unknown>): boolean {
 }
 
 export async function isAdminUser(userId: string): Promise<boolean> {
+  if (!userId || typeof userId !== 'string') return false;
+  return getOrLoadCached<boolean>(`admin:check:${userId}`, 60_000, async () => {
   if (!userId || typeof userId !== 'string') return false;
   const supabase = getSupabaseAdmin();
 
@@ -43,6 +46,7 @@ export async function isAdminUser(userId: string): Promise<boolean> {
   }
 
   return false;
+  });
 }
 
 export async function listDeveloperApplicationsForAdmin(rawStatus?: string): Promise<{
@@ -245,6 +249,7 @@ export async function reviewDeveloperApplication(params: {
     }
   }
 
+  invalidateCache('dev:role:');
   return {
     action: params.action,
     application: mapDeveloperApplicationRow(updatedRow as Record<string, unknown>),

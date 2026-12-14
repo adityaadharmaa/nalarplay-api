@@ -1,3 +1,4 @@
+import { getOrLoadCached, invalidateCache } from '../lib/ttlCache.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { getUserBalances } from './walletService.js';
 import type {
@@ -141,6 +142,7 @@ export async function getDonationConfigAndRecent(): Promise<{
   config: DonationConfigData;
   recentDonations: RecentDonationItem[];
 }> {
+  return getOrLoadCached('donation:config', 10_000, async () => {
   const supabase = getSupabaseAdmin();
 
   // Jalankan query crowdfunding & daftar donatur terbaru secara paralel
@@ -190,10 +192,11 @@ export async function getDonationConfigAndRecent(): Promise<{
       : [];
 
   return {
-    source,
-    config: buildConfigPayload(rawConfig),
-    recentDonations,
-  };
+      source,
+      config: buildConfigPayload(rawConfig),
+      recentDonations,
+    };
+  });
 }
 
 export async function createDonationOrder(input: CreateDonationInput) {
@@ -587,6 +590,7 @@ async function executeSyncDonationOrder(
   const bonusDiamonds = txRecord?.bonus_diamonds ?? Math.floor(amountIdr / 1000);
 
   if (normalized === 'paid') {
+    invalidateCache('donation:config');
     const claimResult = await claimAndCreditDonationAtomically({
       orderId: cleanOrderId,
       userId: targetUserId,

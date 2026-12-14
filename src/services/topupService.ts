@@ -1,3 +1,4 @@
+import { getOrLoadCached } from '../lib/ttlCache.js';
 import type { User } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import {
@@ -105,7 +106,8 @@ export async function getActiveTopupPackages(): Promise<{
   packages: TopupPackage[];
   source: 'storage' | 'default';
 }> {
-  const supabase = getSupabaseAdmin();
+  return getOrLoadCached('topup:packages', 60_000, async () => {
+    const supabase = getSupabaseAdmin();
   const { data: blob, error } = await supabase.storage
     .from(STORAGE_BUCKET)
     .download(PACKAGES_JSON_PATH);
@@ -124,6 +126,7 @@ export async function getActiveTopupPackages(): Promise<{
   }
 
   return { packages: DEFAULT_TOPUP_PACKAGES, source: 'default' };
+  });
 }
 
 export async function creditTopupIdempotent(params: {
