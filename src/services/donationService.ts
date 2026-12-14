@@ -1,702 +1,778 @@
-import { getOrLoadCached, invalidateCache } from '../lib/ttlCache.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
-import { getUserBalances } from './walletService.js';
-import type {
-  CreateDonationInput,
-  DonationConfigData,
-  DonationMilestone,
-  RecentDonationItem,
-  SyncDonationResult,
-} from '../types/donation.js';
+import { getOrLoadCached, invalidateCache } from '../lib/ttlCache.js';
+import * as midtransLib from '../lib/midtrans.js';
 
-const STORAGE_BUCKET = 'game-assets';
-const CONFIG_STORAGE_PATH = 'config/server-crowdfunding.json';
-const MIN_DONATION_IDR = 2000;
-const MAX_DONATION_IDR = 50_000_000;
+export class DonationHttpError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export interface DonationMilestone {
+  amount: number;
+  label: string;
+  reached: boolean;
+}
+
+export interface DonationConfigPayload {
+  title: string;
+  description: string;
+  currentAmount: number;
+  targetAmount: number;
+  supporterCount: number;
+  percentage: number;
+  minAmount: number;
+  bonusRatePer1000: number;
+  presets: number[];
+  milestones: DonationMilestone[];
+}
+
+export interface RecentDonationItem {
+  orderId: string;
+  donorName: string;
+  amountIdr: number;
+  message: string | null;
+  paidAt: string;
+}
+
+const DEFAULT_TITLE = 'Dukung Biaya Server & Infrastruktur NalarPlay';
+const DEFAULT_DESCRIPTION =
+  'Bantu operasional server cloud, database, dan bandwidth agar NalarPlay tetap gratis diakses.';
 const DEFAULT_PRESETS = [5000, 10000, 25000, 50000];
-
-const DEFAULT_MILESTONES: Array<{ amount: number; label: string }> = [
+const DEFAULT_MILESTONES = [
   { amount: 250000, label: 'Server Hosting & Domain' },
   { amount: 600000, label: 'Upgrade Database & CDN' },
   { amount: 1000000, label: 'Server Multiplayer Realtime' },
 ];
 
-// Per-order in-memory lock map untuk mencegah eksekusi paralel pada orderId yang sama
-const inFlightDonationSyncLocks = new Map<string, Promise<SyncDonationResult>>();
+const inFlightDonationSyncLocks = new Map<string, Promise<Record<string, unknown>>>();
 
-function getMidtransRuntimeConfig() {
-  const serverKey = (process.env.MIDTRANS_SERVER_KEY || '').trim();
-  if (!serverKey) {
-    throw new Error('Konfigurasi server error: MIDTRANS_SERVER_KEY belum diset');
-  }
-  const isProduction = process.env.MIDTRANS_IS_PRODUCTION === 'true';
-  return {
-    serverKey,
-    isProduction,
-    snapUrl: isProduction
-      ? 'https://app.midtrans.com/snap/v1/transactions'
-      : 'https://app.sandbox.midtrans.com/snap/v1/transactions',
-    apiBaseUrl: isProduction
-      ? 'https://api.midtrans.com/v2'
-      : 'https://api.sandbox.midtrans.com/v2',
-    authHeader: `Basic ${Buffer.from(`${serverKey}:`).toString('base64')}`,
-  };
+function toNonNegInt(val: unknown, fallback = 0): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.floor(n));
 }
 
-function normalizeMidtransStatus(
-  transactionStatus?: string,
-  fraudStatus?: string
-): 'paid' | 'pending' | 'expired' | 'failed' {
-  const status = (transactionStatus || '').toLowerCase();
-  const fraud = (fraudStatus || '').toLowerCase();
-
-  if (status === 'settlement') return 'paid';
-  if (status === 'capture') {
-    return fraud === 'challenge' ? 'pending' : 'paid';
+function checkPaidStatus(txStatusRaw: unknown, fraudStatusRaw?: unknown): boolean {
+  const tx = String(txStatusRaw ?? '').trim().toLowerCase();
+  const fraud = String(fraudStatusRaw ?? '').trim().toLowerCase();
+  if (tx === 'settlement' || tx === 'paid' || tx === 'credited') return true;
+  if (tx === 'capture') {
+    return !fraud || fraud === 'accept';
   }
-  if (status === 'pending') return 'pending';
-  if (status === 'expire') return 'expired';
-  if (status === 'cancel' || status === 'deny' || status === 'failure') return 'failed';
-  return 'pending';
+  return false;
 }
 
-function buildConfigPayload(raw: Record<string, unknown>): DonationConfigData {
-  const currentAmount = Math.max(
-    0,
-    Math.round(Number(raw.current_amount ?? raw.currentAmount ?? 0) || 0)
+function buildMilestones(raw: unknown, currentAmount: number): DonationMilestone[] {
+  const list = Array.isArray(raw) && raw.length > 0 ? raw : DEFAULT_MILESTONES;
+  return list
+    .map((item) => {
+      const obj = (item ?? {}) as Record<string, unknown>;
+      const amount = toNonNegInt(obj.amount, 0);
+      const label = typeof obj.label === 'string' ? obj.label.trim() : '';
+      if (!label) return null;
+      return {
+        amount,
+        label,
+        reached: currentAmount >= amount,
+      };
+    })
+    .filter((x): x is DonationMilestone => x !== null);
+}
+
+function mapCrowdfundingRow(row: Record<string, unknown>): DonationConfigPayload {
+  const title =
+    typeof row.title === 'string' && row.title.trim()
+      ? row.title.trim()
+      : DEFAULT_TITLE;
+  const description =
+    typeof row.description === 'string' && row.description.trim()
+      ? row.description.trim()
+      : DEFAULT_DESCRIPTION;
+  const currentAmount = toNonNegInt(
+    row.current_amount ?? row.collected_amount ?? row.currentAmount,
+    0
   );
   const targetAmount = Math.max(
-    10000,
-    Math.round(Number(raw.target_amount ?? raw.targetAmount ?? 1000000) || 1000000)
+    1000,
+    toNonNegInt(row.target_amount ?? row.goal_amount ?? row.targetAmount, 1000000)
   );
-  const supporterCount = Math.max(
-    0,
-    Math.round(Number(raw.supporter_count ?? raw.supporterCount ?? 0) || 0)
+  const supporterCount = toNonNegInt(
+    row.supporter_count ?? row.supporters_count ?? row.supporterCount,
+    0
   );
-
-  const rawMilestones = Array.isArray(raw.milestones) ? raw.milestones : DEFAULT_MILESTONES;
-  const milestones: DonationMilestone[] = rawMilestones.map((item) => {
-    const entry = (item ?? {}) as Record<string, unknown>;
-    const amount = Math.max(0, Math.round(Number(entry.amount ?? 0) || 0));
-    const label = String(entry.label ?? 'Target Infrastruktur').trim();
-    return {
-      amount,
-      label,
-      reached: currentAmount >= amount,
-    };
-  });
-
-  const rawPresets = Array.isArray(raw.presets) ? raw.presets : DEFAULT_PRESETS;
-  const presets = rawPresets
-    .map((n) => Math.round(Number(n) || 0))
-    .filter((n) => n >= MIN_DONATION_IDR);
+  const minAmount = Math.max(
+    1000,
+    toNonNegInt(row.min_amount ?? row.minAmount, 2000)
+  );
+  const rawRate = Number(row.bonus_rate_per_1000 ?? row.bonusRatePer1000 ?? 1);
+  const bonusRatePer1000 = Number.isFinite(rawRate) && rawRate >= 0 ? rawRate : 1;
+  const presets =
+    Array.isArray(row.presets) && row.presets.length > 0
+      ? row.presets.map((x) => toNonNegInt(x, 0)).filter((n) => n >= 1000)
+      : [...DEFAULT_PRESETS];
+  const milestones = buildMilestones(row.milestones, currentAmount);
+  const percentage =
+    targetAmount > 0 ? Math.min(100, Math.round((currentAmount / targetAmount) * 100)) : 0;
 
   return {
-    title: String(raw.title ?? 'Dukung Biaya Server & Infrastruktur NalarPlay').trim(),
-    description: String(
-      raw.description ??
-        'Bantu operasional server cloud, database, dan bandwidth agar NalarPlay tetap gratis diakses.'
-    ).trim(),
+    title,
+    description,
     currentAmount,
     targetAmount,
     supporterCount,
-    percentage: Math.min(100, Math.round((currentAmount / targetAmount) * 100)),
-    minAmount: MIN_DONATION_IDR,
-    bonusRatePer1000: 1,
-    presets: presets.length > 0 ? presets : DEFAULT_PRESETS,
+    percentage,
+    minAmount,
+    bonusRatePer1000,
+    presets: presets.length > 0 ? presets : [...DEFAULT_PRESETS],
     milestones,
   };
 }
 
-async function readStorageConfig(): Promise<Record<string, unknown> | null> {
-  try {
-    const supabase = getSupabaseAdmin();
-    const { data, error } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .download(CONFIG_STORAGE_PATH);
-    if (error || !data) return null;
-    const text = await data.text();
-    const parsed = JSON.parse(text);
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, unknown>) : null;
-  } catch {
-    return null;
-  }
-}
+// ============================================================================
+// GET /donation/config
+// ============================================================================
 
-async function writeStorageConfig(updated: Record<string, unknown>): Promise<void> {
-  try {
-    const supabase = getSupabaseAdmin();
-    await supabase.storage
-      .from(STORAGE_BUCKET)
-      .upload(CONFIG_STORAGE_PATH, JSON.stringify(updated, null, 2), {
-        contentType: 'application/json',
-        upsert: true,
-      });
-  } catch {
-    // Abaikan jika gagal menulis fallback storage
-  }
-}
-
-export async function getDonationConfigAndRecent(): Promise<{
-  source: 'database' | 'storage' | 'default';
-  config: DonationConfigData;
-  recentDonations: RecentDonationItem[];
-}> {
+export async function getDonationConfigAndRecent() {
   return getOrLoadCached('donation:config', 10_000, async () => {
-  const supabase = getSupabaseAdmin();
+    const supabase = getSupabaseAdmin();
 
-  // Jalankan query crowdfunding & daftar donatur terbaru secara paralel
-  const [cfRes, recentRes] = await Promise.all([
-    supabase
-      .from('server_crowdfunding')
-      .select('*')
-      .order('id', { ascending: true })
-      .limit(1)
-      .maybeSingle(),
-    supabase
-      .from('server_donations')
-      .select('order_id, donor_name, amount_idr, message, paid_at, created_at')
-      .in('status', ['paid', 'credited'])
-      .order('created_at', { ascending: false })
-      .limit(10),
-  ]);
+    const [cfRes, donationsRes] = await Promise.all([
+      supabase.from('server_crowdfunding').select('*').limit(1).maybeSingle(),
+      supabase
+        .from('server_donations')
+        .select('*')
+        .in('status', ['paid', 'credited'])
+        .order('paid_at', { ascending: false, nullsFirst: false })
+        .order('created_at', { ascending: false })
+        .limit(10),
+    ]);
 
-  let source: 'database' | 'storage' | 'default' = 'default';
-  let rawConfig: Record<string, unknown> = {};
-
-  if (!cfRes.error && cfRes.data) {
-    source = 'database';
-    rawConfig = cfRes.data as Record<string, unknown>;
-  } else {
-    // Hanya akses Storage jika tabel server_crowdfunding belum tersedia
-    const storageConfig = await readStorageConfig();
-    if (storageConfig) {
-      source = 'storage';
-      rawConfig = storageConfig;
+    if (cfRes.error) {
+      throw new DonationHttpError(
+        500,
+        `Gagal membaca konfigurasi crowdfunding: ${cfRes.error.message}`
+      );
     }
-  }
 
-  const recentDonations: RecentDonationItem[] =
-    !recentRes.error && Array.isArray(recentRes.data)
-      ? recentRes.data.map((row) => ({
-          orderId: String(row.order_id ?? ''),
-          donorName: String(row.donor_name || 'Pendukung NalarPlay').trim(),
-          amountIdr: Math.round(Number(row.amount_idr ?? 0) || 0),
-          message: row.message ? String(row.message) : null,
-          paidAt: row.paid_at
-            ? String(row.paid_at)
-            : row.created_at
-              ? String(row.created_at)
-              : null,
-        }))
+    const config = mapCrowdfundingRow(
+      (cfRes.data ?? {}) as Record<string, unknown>
+    );
+
+    const recentRows = Array.isArray(donationsRes.data)
+      ? (donationsRes.data as Array<Record<string, unknown>>)
       : [];
 
-  return {
-      source,
-      config: buildConfigPayload(rawConfig),
+    const recentDonations: RecentDonationItem[] = recentRows.map((r) => ({
+      orderId: String(r.order_id ?? r.id ?? ''),
+      donorName:
+        typeof r.donor_name === 'string' && r.donor_name.trim()
+          ? r.donor_name.trim()
+          : typeof r.name === 'string' && r.name.trim()
+            ? r.name.trim()
+            : 'Anonim',
+      amountIdr: toNonNegInt(r.amount_idr ?? r.amount, 0),
+      message: typeof r.message === 'string' && r.message.trim() ? r.message.trim() : null,
+      paidAt: String(r.paid_at ?? r.created_at ?? new Date().toISOString()),
+    }));
+
+    return {
+      source: 'database' as const,
+      config,
       recentDonations,
     };
   });
 }
 
-export async function createDonationOrder(input: CreateDonationInput) {
-  const amountIdr = Math.round(Number(input.amountIdr));
-  if (!Number.isFinite(amountIdr) || amountIdr < MIN_DONATION_IDR) {
-    throw new Error(`Nominal donasi minimal Rp${MIN_DONATION_IDR.toLocaleString('id-ID')}`);
+export const getDonationConfig = getDonationConfigAndRecent;
+
+// ============================================================================
+// POST /donation/create
+// ============================================================================
+
+async function requestMidtransSnapDonation(params: {
+  orderId: string;
+  amountIdr: number;
+  donorName: string;
+  donorEmail: string;
+  finishRedirectUrl: string;
+}): Promise<{ token: string; redirectUrl: string }> {
+  const libAny = midtransLib as Record<string, unknown>;
+
+  if (typeof libAny.createMidtransSnapCheckout === 'function') {
+    const res = (await (libAny.createMidtransSnapCheckout as (arg: Record<string, unknown>) => Promise<Record<string, unknown>>)({
+      orderId: params.orderId,
+      grossAmount: params.amountIdr,
+      itemId: 'server-donation',
+      itemName: `Donasi Server NalarPlay (Rp${params.amountIdr.toLocaleString('id-ID')})`,
+      customerName: params.donorName,
+      customerEmail: params.donorEmail,
+      finishRedirectUrl: params.finishRedirectUrl,
+      callbackFinishUrl: params.finishRedirectUrl,
+    })) as Record<string, unknown>;
+
+    const token = String(res.token ?? res.snapToken ?? '');
+    const redirectUrl = String(res.redirect_url ?? res.redirectUrl ?? '');
+    if (token && redirectUrl) {
+      return { token, redirectUrl };
+    }
   }
-  if (amountIdr > MAX_DONATION_IDR) {
-    throw new Error(`Nominal donasi maksimal Rp${MAX_DONATION_IDR.toLocaleString('id-ID')}`);
+
+  const serverKey = (process.env.MIDTRANS_SERVER_KEY || '').trim();
+  if (!serverKey) {
+    throw new DonationHttpError(500, 'MIDTRANS_SERVER_KEY belum dikonfigurasi.');
   }
 
-  const bonusDiamonds = Math.floor(amountIdr / 1000);
-  const donorName = (input.donorName || 'Pendukung NalarPlay').trim().slice(0, 60);
-  const donorEmail = (input.donorEmail || '').trim().slice(0, 120) || null;
-  const message = (input.message || '').trim().slice(0, 240) || null;
+  const isProd = String(process.env.MIDTRANS_IS_PRODUCTION || '').toLowerCase() === 'true';
+  const snapEndpoint = isProd
+    ? 'https://app.midtrans.com/snap/v1/transactions'
+    : 'https://app.sandbox.midtrans.com/snap/v1/transactions';
 
-  const orderId = `NP-DON-${Date.now()}-${Math.floor(100 + Math.random() * 899)}`;
-  const midtrans = getMidtransRuntimeConfig();
-
-  const snapPayload = {
-    transaction_details: {
-      order_id: orderId,
-      gross_amount: amountIdr,
-    },
-    item_details: [
-      {
-        id: 'SERVER-DONATION',
-        price: amountIdr,
-        quantity: 1,
-        name: `Donasi Server NalarPlay (${amountIdr.toLocaleString('id-ID')})`.slice(0, 50),
-      },
-    ],
-    customer_details: {
-      first_name: donorName.slice(0, 50),
-      ...(donorEmail ? { email: donorEmail } : {}),
-    },
-    callbacks: {
-      finish: `https://nalarplay.tech/?donation=finish&order_id=${encodeURIComponent(orderId)}`,
-    },
-  };
-
-  const snapRes = await fetch(midtrans.snapUrl, {
+  const authHeader = 'Basic ' + Buffer.from(`${serverKey}:`).toString('base64');
+  const snapResp = await fetch(snapEndpoint, {
     method: 'POST',
     headers: {
       Accept: 'application/json',
       'Content-Type': 'application/json',
-      Authorization: midtrans.authHeader,
+      Authorization: authHeader,
     },
-    body: JSON.stringify(snapPayload),
+    body: JSON.stringify({
+      transaction_details: {
+        order_id: params.orderId,
+        gross_amount: params.amountIdr,
+      },
+      item_details: [
+        {
+          id: 'server-donation',
+          price: params.amountIdr,
+          quantity: 1,
+          name: `Donasi Server NalarPlay (Rp${params.amountIdr.toLocaleString('id-ID')})`.slice(0, 50),
+        },
+      ],
+      customer_details: {
+        first_name: params.donorName,
+        email: params.donorEmail,
+      },
+      callbacks: {
+        finish: params.finishRedirectUrl,
+      },
+    }),
   });
 
-  const snapJson = (await snapRes.json().catch(() => ({}))) as {
-    token?: string;
-    redirect_url?: string;
-    error_messages?: string[];
-  };
+  const snapJson = (await snapResp.json().catch(() => ({}))) as Record<string, unknown>;
+  const token = String(snapJson.token ?? '');
+  const redirectUrl = String(snapJson.redirect_url ?? '');
 
-  if (!snapRes.ok || !snapJson.token || !snapJson.redirect_url) {
-    const detail = Array.isArray(snapJson.error_messages)
+  if (!snapResp.ok || !token || !redirectUrl) {
+    const errMsgs = Array.isArray(snapJson.error_messages)
       ? snapJson.error_messages.join(', ')
-      : 'Gagal membuat sesi pembayaran Midtrans Snap';
-    throw new Error(detail);
+      : '';
+    throw new DonationHttpError(
+      502,
+      `Gagal membuat transaksi Midtrans Snap: ${errMsgs || snapResp.statusText}`
+    );
   }
 
-  const supabase = getSupabaseAdmin();
-  const expiresAt = new Date(Date.now() + 15 * 60 * 1000).toISOString();
+  return { token, redirectUrl };
+}
 
-  const { error: insertError } = await supabase.from('server_donations').insert({
+export async function createDonationOrder(
+  inputOrAmount:
+    | {
+        userId?: string | null;
+        amountIdr?: unknown;
+        amount?: unknown;
+        donorName?: unknown;
+        donorEmail?: unknown;
+        message?: unknown;
+      }
+    | Record<string, unknown>,
+  maybeUserId?: string | null
+) {
+  const params = (inputOrAmount ?? {}) as Record<string, unknown>;
+  const userId =
+    (typeof params.userId === 'string' && params.userId ? params.userId : null) ??
+    maybeUserId ??
+    null;
+
+  const rawAmount = params.amountIdr !== undefined ? params.amountIdr : params.amount;
+  const amountIdr = Math.floor(Number(rawAmount));
+  if (!Number.isFinite(amountIdr) || amountIdr < 2000 || amountIdr > 50_000_000) {
+    throw new DonationHttpError(
+      400,
+      'Nominal donasi wajib antara Rp2.000 hingga Rp50.000.000.'
+    );
+  }
+
+  const donorName =
+    typeof params.donorName === 'string' && params.donorName.trim()
+      ? params.donorName.trim().slice(0, 60)
+      : 'Anonim';
+  const donorEmail =
+    typeof params.donorEmail === 'string' && params.donorEmail.trim()
+      ? params.donorEmail.trim().slice(0, 120)
+      : null;
+  const message =
+    typeof params.message === 'string' && params.message.trim()
+      ? params.message.trim().slice(0, 240)
+      : null;
+
+  const bonusDiamonds = Math.max(0, Math.floor(amountIdr / 1000));
+  const orderId = `NP-DON-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
+  const finishRedirectUrl = `https://nalarplay.tech/?donation=finish&order_id=${encodeURIComponent(orderId)}`;
+
+  const snap = await requestMidtransSnapDonation({
+    orderId,
+    amountIdr,
+    donorName,
+    donorEmail: donorEmail || 'donor@nalarplay.tech',
+    finishRedirectUrl,
+  });
+
+  const supabase = getSupabaseAdmin();
+  const nowIso = new Date().toISOString();
+
+  const insertRecord: Record<string, unknown> = {
     order_id: orderId,
-    user_id: input.userId,
+    user_id: userId,
     donor_name: donorName,
     donor_email: donorEmail,
     message,
     amount_idr: amountIdr,
     bonus_diamonds: bonusDiamonds,
     status: 'pending',
-    gateway_ref_id: snapJson.token,
-    payment_url: snapJson.redirect_url,
-  });
+    snap_token: snap.token,
+    redirect_url: snap.redirectUrl,
+    created_at: nowIso,
+    updated_at: nowIso,
+  };
+
+  let { error: insertError } = await supabase
+    .from('server_donations')
+    .insert(insertRecord);
+
+  if (insertError && insertError.message.includes('column')) {
+    const legacyRecord: Record<string, unknown> = {
+      order_id: orderId,
+      user_id: userId,
+      donor_name: donorName,
+      name: donorName,
+      message,
+      amount_idr: amountIdr,
+      amount: amountIdr,
+      status: 'pending',
+      created_at: nowIso,
+    };
+    const retry = await supabase.from('server_donations').insert(legacyRecord);
+    insertError = retry.error;
+  }
 
   if (insertError) {
-    // Fallback Storage hanya dipakai jika tabel server_donations belum ada
-    await supabase.storage
-      .from(STORAGE_BUCKET)
-      .upload(
-        `donations/pending/${orderId}.json`,
-        JSON.stringify(
-          {
-            order_id: orderId,
-            user_id: input.userId,
-            donor_name: donorName,
-            donor_email: donorEmail,
-            message,
-            amount_idr: amountIdr,
-            bonus_diamonds: bonusDiamonds,
-            status: 'pending',
-            created_at: new Date().toISOString(),
-          },
-          null,
-          2
-        ),
-        { contentType: 'application/json', upsert: true }
-      );
+    throw new DonationHttpError(
+      500,
+      `Gagal mencatat transaksi donasi ke database: ${insertError.message}`
+    );
   }
 
-  const order = {
-    orderId,
-    amountIdr,
-    bonusDiamonds,
-    donorName,
-    message,
-    status: 'pending' as const,
-    checkoutMode: 'snap' as const,
-    qrString: null,
-    qrUrl: null,
-    snapToken: snapJson.token,
-    redirectUrl: snapJson.redirect_url,
-    expiresAt,
-  };
+  const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
 
   return {
-    order,
+    order: {
+      orderId,
+      amountIdr,
+      bonusDiamonds,
+      donorName,
+      message,
+      status: 'pending',
+      checkoutMode: 'snap',
+      qrString: null,
+      qrUrl: null,
+      snapToken: snap.token,
+      redirectUrl: snap.redirectUrl,
+      expiresAt,
+    },
     orderId,
     amountIdr,
     bonusDiamonds,
-    checkoutMode: 'snap' as const,
-    snapToken: snapJson.token,
-    redirectUrl: snapJson.redirect_url,
-    paymentUrl: snapJson.redirect_url,
+    checkoutMode: 'snap',
+    snapToken: snap.token,
+    redirectUrl: snap.redirectUrl,
+    paymentUrl: snap.redirectUrl,
     qrUrl: null,
     qrString: null,
   };
 }
 
-async function creditBonusDiamondsToUser(userId: string | null, bonusDiamonds: number): Promise<void> {
-  if (!userId || bonusDiamonds <= 0) return;
+// ============================================================================
+// POST /donation/sync & Webhook Midtrans NP-DON-* (Atomic DB Write, No Swallowing)
+// ============================================================================
+
+async function executeDonationSettlement(params: {
+  orderId: string;
+  userId?: string | null;
+  paymentType?: string | null;
+  transactionId?: string | null;
+  verifiedPaidFromWebhook?: boolean;
+  webhookGrossAmount?: number;
+}): Promise<Record<string, unknown>> {
+  const orderId = params.orderId.trim();
+  if (!orderId || !orderId.startsWith('NP-DON-')) {
+    throw new DonationHttpError(400, 'Format orderId donasi tidak valid.');
+  }
+
   const supabase = getSupabaseAdmin();
-  const { data: prof } = await supabase
-    .from('profiles')
-    .select('diamonds')
-    .eq('id', userId)
+
+  const { data: existingDonationRaw, error: fetchDonErr } = await supabase
+    .from('server_donations')
+    .select('*')
+    .eq('order_id', orderId)
     .maybeSingle();
 
-  if (prof) {
-    await supabase
-      .from('profiles')
-      .update({ diamonds: Number(prof.diamonds ?? 0) + bonusDiamonds })
-      .eq('id', userId);
+  if (fetchDonErr) {
+    throw new DonationHttpError(
+      500,
+      `Gagal memeriksa transaksi donasi di database: ${fetchDonErr.message}`
+    );
   }
-}
 
-async function claimAndCreditDonationAtomically(params: {
-  orderId: string;
-  userId: string | null;
-  amountIdr: number;
-  bonusDiamonds: number;
-  gatewayRefId: string | null;
-  paymentChannel: string | null;
-}): Promise<{ alreadyCredited: boolean; updatedConfig?: DonationConfigData }> {
-  const supabase = getSupabaseAdmin();
+  const existingDonation = (existingDonationRaw ?? null) as Record<string, unknown> | null;
+  const currentDbStatus = String(existingDonation?.status ?? '').toLowerCase();
+
+  if (currentDbStatus === 'paid' || currentDbStatus === 'credited') {
+    const [cfRes, walletRes] = await Promise.all([
+      supabase.from('server_crowdfunding').select('*').limit(1).maybeSingle(),
+      existingDonation?.user_id || params.userId
+        ? supabase
+            .from('profiles')
+            .select('diamonds, coins')
+            .eq('id', String(existingDonation?.user_id || params.userId))
+            .maybeSingle()
+        : Promise.resolve({ data: null, error: null }),
+    ]);
+
+    const cfg = mapCrowdfundingRow((cfRes.data ?? {}) as Record<string, unknown>);
+    return {
+      orderId,
+      status: 'paid',
+      alreadyCredited: true,
+      amountIdr: toNonNegInt(existingDonation?.amount_idr ?? existingDonation?.amount, 0),
+      bonusDiamonds: toNonNegInt(existingDonation?.bonus_diamonds, 0),
+      config: {
+        currentAmount: cfg.currentAmount,
+        targetAmount: cfg.targetAmount,
+        supporterCount: cfg.supporterCount,
+        percentage: cfg.percentage,
+      },
+      wallet: walletRes.data
+        ? {
+            diamonds: toNonNegInt(walletRes.data.diamonds, 0),
+            coins: toNonNegInt(walletRes.data.coins, 0),
+          }
+        : undefined,
+    };
+  }
+
+  let paymentType = params.paymentType ?? null;
+  let transactionId = params.transactionId ?? null;
+  let midtransGrossAmount = toNonNegInt(params.webhookGrossAmount, 0);
+
+  if (!params.verifiedPaidFromWebhook) {
+    const midStatus = (await midtransLib.fetchMidtransTransactionStatus(
+      orderId
+    )) as unknown as Record<string, unknown>;
+    const txStatus = String(midStatus.transaction_status || '').toLowerCase();
+    const fraudStatus = String(midStatus.fraud_status || '').toLowerCase();
+
+    if (!checkPaidStatus(txStatus, fraudStatus)) {
+      return {
+        orderId,
+        status: txStatus || 'pending',
+        alreadyCredited: false,
+      };
+    }
+
+    paymentType = midStatus.payment_type ? String(midStatus.payment_type) : paymentType;
+    transactionId = midStatus.transaction_id ? String(midStatus.transaction_id) : transactionId;
+    midtransGrossAmount = toNonNegInt(midStatus.gross_amount, 0);
+  }
+
+  const amountIdr = Math.max(
+    1000,
+    toNonNegInt(
+      existingDonation?.amount_idr ?? existingDonation?.amount ?? midtransGrossAmount,
+      midtransGrossAmount || 2000
+    )
+  );
+  const bonusDiamonds = Math.max(
+    0,
+    toNonNegInt(existingDonation?.bonus_diamonds, Math.floor(amountIdr / 1000))
+  );
+  const targetUserId =
+    (existingDonation?.user_id ? String(existingDonation.user_id) : null) ||
+    params.userId ||
+    null;
   const nowIso = new Date().toISOString();
 
-  // 1. KLAIM ATOMIK DI DATABASE TERLEBIH DAHULU:
-  // Hanya ubah status ke 'paid' jika status sebelumnya BUKAN 'paid' maupun 'credited'
-  const { data: claimedRows, error: claimError } = await supabase
+  if (!existingDonation) {
+    const { error: insertMissingErr } = await supabase.from('server_donations').insert({
+      order_id: orderId,
+      user_id: targetUserId,
+      donor_name: 'Supporter NalarPlay',
+      amount_idr: amountIdr,
+      bonus_diamonds: bonusDiamonds,
+      status: 'pending',
+      created_at: nowIso,
+      updated_at: nowIso,
+    });
+    if (insertMissingErr) {
+      throw new DonationHttpError(
+        500,
+        `Gagal menyisipkan baris order donasi ke server_donations: ${insertMissingErr.message}`
+      );
+    }
+  }
+
+  const { data: claimedRows, error: claimErr } = await supabase
     .from('server_donations')
     .update({
       status: 'paid',
+      payment_type: paymentType,
+      midtrans_transaction_id: transactionId,
       paid_at: nowIso,
-      gateway_ref_id: params.gatewayRefId,
-      payment_channel: params.paymentChannel,
+      updated_at: nowIso,
     })
-    .eq('order_id', params.orderId)
+    .eq('order_id', orderId)
     .not('status', 'in', '("paid","credited")')
-    .select('order_id, user_id, amount_idr, bonus_diamonds');
+    .select('*');
 
-  if (!claimError) {
-    // Jika 0 baris ter-update, berarti transaksi sudah pernah diklaim/dikreditkan sebelumnya!
-    if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
-      return { alreadyCredited: true };
-    }
-
-    const claimed = claimedRows[0] as Record<string, unknown>;
-    const effectiveUserId = (claimed.user_id ? String(claimed.user_id) : null) || params.userId;
-    const effectiveAmount = Math.max(
-      0,
-      Math.round(Number(claimed.amount_idr ?? params.amountIdr) || 0)
+  if (claimErr) {
+    throw new DonationHttpError(
+      500,
+      `Gagal memperbarui status paid di server_donations: ${claimErr.message}`
     );
-    const effectiveBonus = Math.max(
-      0,
-      Math.round(Number(claimed.bonus_diamonds ?? params.bonusDiamonds) || 0)
-    );
+  }
 
-    // Baca server_crowdfunding dari DB (tanpa menyentuh Storage JSON!)
-    const { data: cfRow, error: cfError } = await supabase
-      .from('server_crowdfunding')
-      .select('*')
-      .order('id', { ascending: true })
-      .limit(1)
-      .maybeSingle();
-
-    if (!cfError && cfRow) {
-      const nextAmount = Number(cfRow.current_amount ?? 0) + effectiveAmount;
-      const nextSupporters = Number(cfRow.supporter_count ?? 0) + 1;
-
-      // Update crowdfunding dan bonus Berlian secara paralel
-      await Promise.all([
-        supabase
-          .from('server_crowdfunding')
-          .update({
-            current_amount: nextAmount,
-            supporter_count: nextSupporters,
-            updated_at: nowIso,
-          })
-          .eq('id', cfRow.id),
-        creditBonusDiamondsToUser(effectiveUserId, effectiveBonus),
-      ]);
-
-      return {
-        alreadyCredited: false,
-        updatedConfig: buildConfigPayload({
-          ...(cfRow as Record<string, unknown>),
-          current_amount: nextAmount,
-          supporter_count: nextSupporters,
-        }),
-      };
-    }
-
-    // Jika tabel server_crowdfunding tidak ada, gunakan fallback Storage dengan creditedOrderIds
-    const storageCfg = (await readStorageConfig()) ?? {};
-    const creditedOrderIds = Array.isArray(storageCfg.creditedOrderIds)
-      ? storageCfg.creditedOrderIds.map(String)
-      : [];
-
-    if (creditedOrderIds.includes(params.orderId)) {
-      return { alreadyCredited: true };
-    }
-
-    const nextStorageAmount =
-      Number(storageCfg.currentAmount ?? storageCfg.current_amount ?? 0) + effectiveAmount;
-    const nextStorageSupporters =
-      Number(storageCfg.supporterCount ?? storageCfg.supporter_count ?? 0) + 1;
-    const nextCreditedIds = [...creditedOrderIds.slice(-499), params.orderId];
-
-    const updatedRaw = {
-      ...storageCfg,
-      currentAmount: nextStorageAmount,
-      supporterCount: nextStorageSupporters,
-      creditedOrderIds: nextCreditedIds,
-      updatedAt: nowIso,
-    };
-
-    await Promise.all([
-      writeStorageConfig(updatedRaw),
-      creditBonusDiamondsToUser(effectiveUserId, effectiveBonus),
-    ]);
-
+  if (!Array.isArray(claimedRows) || claimedRows.length === 0) {
+    const cfRes = await supabase.from('server_crowdfunding').select('*').limit(1).maybeSingle();
+    const cfg = mapCrowdfundingRow((cfRes.data ?? {}) as Record<string, unknown>);
     return {
-      alreadyCredited: false,
-      updatedConfig: buildConfigPayload(updatedRaw),
-    };
-  }
-
-  // 2. FALLBACK JIKA TABEL server_donations BELUM DIMIGRASI:
-  // Cek & klaim orderId secara atomik lewat key creditedOrderIds di config/server-crowdfunding.json
-  const storageCfg = (await readStorageConfig()) ?? {};
-  const creditedOrderIds = Array.isArray(storageCfg.creditedOrderIds)
-    ? storageCfg.creditedOrderIds.map(String)
-    : [];
-
-  if (creditedOrderIds.includes(params.orderId)) {
-    return { alreadyCredited: true };
-  }
-
-  const nextStorageAmount =
-    Number(storageCfg.currentAmount ?? storageCfg.current_amount ?? 0) + params.amountIdr;
-  const nextStorageSupporters =
-    Number(storageCfg.supporterCount ?? storageCfg.supporter_count ?? 0) + 1;
-  const nextCreditedIds = [...creditedOrderIds.slice(-499), params.orderId];
-
-  const updatedRaw = {
-    ...storageCfg,
-    currentAmount: nextStorageAmount,
-    supporterCount: nextStorageSupporters,
-    creditedOrderIds: nextCreditedIds,
-    updatedAt: nowIso,
-  };
-
-  await Promise.all([
-    writeStorageConfig(updatedRaw),
-    creditBonusDiamondsToUser(params.userId, params.bonusDiamonds),
-  ]);
-
-  return {
-    alreadyCredited: false,
-    updatedConfig: buildConfigPayload(updatedRaw),
-  };
-}
-
-async function executeSyncDonationOrder(
-  cleanOrderId: string,
-  authenticatedUserId: string | null,
-  preloadedMidtransPayload?: Record<string, unknown>
-): Promise<SyncDonationResult> {
-  const supabase = getSupabaseAdmin();
-
-  let txRecord: {
-    user_id: string | null;
-    amount_idr: number;
-    bonus_diamonds: number;
-    status: string;
-  } | null = null;
-
-  const { data: dbTx, error: dbTxError } = await supabase
-    .from('server_donations')
-    .select('user_id, amount_idr, bonus_diamonds, status')
-    .eq('order_id', cleanOrderId)
-    .maybeSingle();
-
-  if (!dbTxError && dbTx) {
-    txRecord = {
-      user_id: dbTx.user_id ? String(dbTx.user_id) : null,
-      amount_idr: Math.round(Number(dbTx.amount_idr ?? 0) || 0),
-      bonus_diamonds: Math.round(Number(dbTx.bonus_diamonds ?? 0) || 0),
-      status: String(dbTx.status ?? 'pending'),
-    };
-  } else if (dbTxError) {
-    // Hanya baca pending JSON di Storage jika tabel server_donations tidak tersedia
-    const { data: pendingBlob } = await supabase.storage
-      .from(STORAGE_BUCKET)
-      .download(`donations/pending/${cleanOrderId}.json`);
-    if (pendingBlob) {
-      const parsed = JSON.parse(await pendingBlob.text()) as Record<string, unknown>;
-      txRecord = {
-        user_id: parsed.user_id ? String(parsed.user_id) : null,
-        amount_idr: Math.round(Number(parsed.amount_idr ?? 0) || 0),
-        bonus_diamonds: Math.round(Number(parsed.bonus_diamonds ?? 0) || 0),
-        status: String(parsed.status ?? 'pending'),
-      };
-    }
-  }
-
-  const targetUserId = txRecord?.user_id || authenticatedUserId || null;
-
-  // Jika sudah paid/credited di DB, langsung kembalikan config + wallet secara paralel!
-  if (txRecord && (txRecord.status === 'paid' || txRecord.status === 'credited')) {
-    const [latest, wallet] = await Promise.all([
-      getDonationConfigAndRecent(),
-      targetUserId ? getUserBalances(targetUserId) : Promise.resolve(null),
-    ]);
-
-    return {
-      orderId: cleanOrderId,
+      orderId,
       status: 'paid',
       alreadyCredited: true,
-      amountIdr: txRecord.amount_idr,
-      bonusDiamonds: txRecord.bonus_diamonds,
-      config: latest.config,
-      ...(wallet ? { wallet: { diamonds: wallet.diamonds, coins: wallet.coins } } : {}),
+      amountIdr,
+      bonusDiamonds,
+      config: {
+        currentAmount: cfg.currentAmount,
+        targetAmount: cfg.targetAmount,
+        supporterCount: cfg.supporterCount,
+        percentage: cfg.percentage,
+      },
     };
   }
 
-  // Gunakan payload webhook jika tersedia, atau cek status langsung ke Midtrans
-  let statusJson: Record<string, unknown> = preloadedMidtransPayload ?? {};
-  if (!preloadedMidtransPayload) {
-    const midtrans = getMidtransRuntimeConfig();
-    const statusRes = await fetch(
-      `${midtrans.apiBaseUrl}/${encodeURIComponent(cleanOrderId)}/status`,
-      {
-        method: 'GET',
-        headers: {
-          Accept: 'application/json',
-          Authorization: midtrans.authHeader,
-        },
-      }
-    );
+  const { data: cfRowRaw, error: cfFetchErr } = await supabase
+    .from('server_crowdfunding')
+    .select('*')
+    .limit(1)
+    .maybeSingle();
 
-    statusJson = (await statusRes.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!statusRes.ok && statusRes.status !== 404) {
-      throw new Error('Gagal memeriksa status donasi ke payment gateway');
+  if (cfFetchErr) {
+    throw new DonationHttpError(
+      500,
+      `Gagal membaca baris aktif server_crowdfunding: ${cfFetchErr.message}`
+    );
+  }
+
+  const cfRow = (cfRowRaw ?? null) as Record<string, unknown> | null;
+  const prevCurrent = toNonNegInt(
+    cfRow?.current_amount ?? cfRow?.collected_amount ?? cfRow?.currentAmount,
+    0
+  );
+  const prevSupporters = toNonNegInt(
+    cfRow?.supporter_count ?? cfRow?.supporters_count ?? cfRow?.supporterCount,
+    0
+  );
+  const nextCurrent = prevCurrent + amountIdr;
+  const nextSupporters = prevSupporters + 1;
+  const nextMilestones = buildMilestones(cfRow?.milestones, nextCurrent);
+
+  let updatedCfRow: Record<string, unknown> | null = null;
+  if (cfRow && cfRow.id !== undefined && cfRow.id !== null) {
+    const keys = new Set(Object.keys(cfRow));
+    const cfPatch: Record<string, unknown> = {};
+    if (keys.has('current_amount')) cfPatch.current_amount = nextCurrent;
+    if (keys.has('collected_amount')) cfPatch.collected_amount = nextCurrent;
+    if (keys.has('supporter_count')) cfPatch.supporter_count = nextSupporters;
+    if (keys.has('supporters_count')) cfPatch.supporters_count = nextSupporters;
+    if (keys.has('milestones')) cfPatch.milestones = nextMilestones;
+    if (keys.has('updated_at')) cfPatch.updated_at = nowIso;
+
+    const { data: upData, error: upErr } = await supabase
+      .from('server_crowdfunding')
+      .update(cfPatch)
+      .eq('id', cfRow.id)
+      .select('*')
+      .single();
+
+    if (upErr || !upData) {
+      throw new DonationHttpError(
+        500,
+        `Gagal memperbarui progres server_crowdfunding: ${upErr?.message || 'unknown error'}`
+      );
+    }
+    updatedCfRow = upData as Record<string, unknown>;
+  } else {
+    const { data: insData, error: insErr } = await supabase
+      .from('server_crowdfunding')
+      .insert({
+        current_amount: nextCurrent,
+        target_amount: 1000000,
+        supporter_count: nextSupporters,
+        milestones: nextMilestones,
+        updated_at: nowIso,
+      })
+      .select('*')
+      .single();
+
+    if (insErr || !insData) {
+      throw new DonationHttpError(
+        500,
+        `Gagal menyisipkan progres ke server_crowdfunding: ${insErr?.message || 'unknown error'}`
+      );
+    }
+    updatedCfRow = insData as Record<string, unknown>;
+  }
+
+  let walletResult: { diamonds: number; coins: number } | undefined;
+  if (targetUserId && bonusDiamonds > 0) {
+    const { data: prof } = await supabase
+      .from('profiles')
+      .select('diamonds, coins')
+      .eq('id', targetUserId)
+      .maybeSingle();
+
+    if (prof) {
+      const nextDiamonds = toNonNegInt(prof.diamonds, 0) + bonusDiamonds;
+      const { data: updatedProf } = await supabase
+        .from('profiles')
+        .update({ diamonds: nextDiamonds })
+        .eq('id', targetUserId)
+        .select('diamonds, coins')
+        .maybeSingle();
+
+      walletResult = {
+        diamonds: toNonNegInt(updatedProf?.diamonds ?? nextDiamonds, nextDiamonds),
+        coins: toNonNegInt(updatedProf?.coins ?? prof.coins, 0),
+      };
+    }
+
+    try {
+      await supabase.from('user_notifications').insert({
+        user_id: targetUserId,
+        title: 'Donasi Biaya Server Diterima',
+        message: `Terima kasih atas donasi Rp${amountIdr.toLocaleString('id-ID')}! Bonus +${bonusDiamonds} Berlian telah ditambahkan ke akunmu.`,
+        type: 'donation',
+        is_read: false,
+      });
+    } catch {
+      // Abaikan jika tabel user_notifications opsional
     }
   }
 
-  const normalized = normalizeMidtransStatus(
-    typeof statusJson.transaction_status === 'string' ? statusJson.transaction_status : undefined,
-    typeof statusJson.fraud_status === 'string' ? statusJson.fraud_status : undefined
-  );
+  invalidateCache('donation:');
+  invalidateCache('donation:config');
 
-  const amountIdr =
-    txRecord?.amount_idr || Math.round(Number(statusJson.gross_amount ?? 0) || 0);
-  const bonusDiamonds = txRecord?.bonus_diamonds ?? Math.floor(amountIdr / 1000);
-
-  if (normalized === 'paid') {
-    invalidateCache('donation:config');
-    const claimResult = await claimAndCreditDonationAtomically({
-      orderId: cleanOrderId,
-      userId: targetUserId,
-      amountIdr,
-      bonusDiamonds,
-      gatewayRefId:
-        typeof statusJson.transaction_id === 'string' ? statusJson.transaction_id : null,
-      paymentChannel:
-        typeof statusJson.payment_type === 'string' ? statusJson.payment_type : 'snap',
-    });
-
-    // Ambil config terbaru (jika belum didapat dari claimResult) & wallet secara paralel
-    const [configData, wallet] = await Promise.all([
-      claimResult.updatedConfig
-        ? Promise.resolve(claimResult.updatedConfig)
-        : getDonationConfigAndRecent().then((r) => r.config),
-      targetUserId ? getUserBalances(targetUserId) : Promise.resolve(null),
-    ]);
-
-    return {
-      orderId: cleanOrderId,
-      status: 'paid',
-      alreadyCredited: claimResult.alreadyCredited,
-      amountIdr,
-      bonusDiamonds,
-      config: configData,
-      ...(wallet ? { wallet: { diamonds: wallet.diamonds, coins: wallet.coins } } : {}),
-    };
-  }
-
-  if (normalized === 'expired' || normalized === 'failed') {
-    const [latest, wallet] = await Promise.all([
-      supabase
-        .from('server_donations')
-        .update({ status: normalized })
-        .eq('order_id', cleanOrderId)
-        .not('status', 'in', '("paid","credited")')
-        .then(() => getDonationConfigAndRecent()),
-      targetUserId ? getUserBalances(targetUserId) : Promise.resolve(null),
-    ]);
-
-    return {
-      orderId: cleanOrderId,
-      status: normalized,
-      alreadyCredited: false,
-      amountIdr,
-      bonusDiamonds,
-      config: latest.config,
-      ...(wallet ? { wallet: { diamonds: wallet.diamonds, coins: wallet.coins } } : {}),
-    };
-  }
-
-  const latest = await getDonationConfigAndRecent();
+  const finalCfg = mapCrowdfundingRow(updatedCfRow);
   return {
-    orderId: cleanOrderId,
-    status: normalized,
+    orderId,
+    status: 'paid',
     alreadyCredited: false,
     amountIdr,
     bonusDiamonds,
-    config: latest.config,
+    config: {
+      currentAmount: finalCfg.currentAmount,
+      targetAmount: finalCfg.targetAmount,
+      supporterCount: finalCfg.supporterCount,
+      percentage: finalCfg.percentage,
+    },
+    wallet: walletResult,
   };
 }
 
+// Mendukung panggilan baik syncDonationOrder(orderId, userId) maupun syncDonationOrder({ orderId, userId })
 export async function syncDonationOrder(
-  orderId: string,
-  authenticatedUserId: string | null,
-  preloadedMidtransPayload?: Record<string, unknown>
-): Promise<SyncDonationResult> {
-  const cleanOrderId = orderId.trim();
-  if (!cleanOrderId || !cleanOrderId.startsWith('NP-DON-')) {
-    throw new Error('Format orderId donasi tidak valid');
-  }
+  orderIdOrParams: string | { orderId: string; userId?: string | null },
+  maybeUserId?: string | null
+) {
+  const orderId =
+    typeof orderIdOrParams === 'string'
+      ? orderIdOrParams.trim()
+      : String(orderIdOrParams.orderId || '').trim();
+  const userId =
+    typeof orderIdOrParams === 'string'
+      ? maybeUserId ?? null
+      : orderIdOrParams.userId ?? null;
 
-  const existingPromise = inFlightDonationSyncLocks.get(cleanOrderId);
-  if (existingPromise) {
-    const sharedResult = await existingPromise;
-    // Jika caller kedua terautentikasi namun result pertama belum membawa wallet, ambil wallet secara langsung
-    if (authenticatedUserId && !sharedResult.wallet) {
-      const wallet = await getUserBalances(authenticatedUserId);
-      return {
-        ...sharedResult,
-        alreadyCredited: true,
-        wallet: { diamonds: wallet.diamonds, coins: wallet.coins },
-      };
-    }
-    return {
-      ...sharedResult,
-      alreadyCredited: sharedResult.status === 'paid' ? true : sharedResult.alreadyCredited,
-    };
-  }
+  const existing = inFlightDonationSyncLocks.get(orderId);
+  if (existing) return existing;
 
-  const taskPromise = executeSyncDonationOrder(
-    cleanOrderId,
-    authenticatedUserId,
-    preloadedMidtransPayload
-  ).finally(() => {
-    inFlightDonationSyncLocks.delete(cleanOrderId);
+  const task = executeDonationSettlement({
+    orderId,
+    userId,
+  }).finally(() => {
+    inFlightDonationSyncLocks.delete(orderId);
   });
 
-  inFlightDonationSyncLocks.set(cleanOrderId, taskPromise);
-  return taskPromise;
+  inFlightDonationSyncLocks.set(orderId, task);
+  return task;
 }
 
-export async function processMidtransDonationWebhook(payload: unknown) {
-  const rawPayload =
-    payload && typeof payload === 'object' ? (payload as Record<string, unknown>) : {};
-  const orderId = String(rawPayload.order_id ?? '').trim();
-  return syncDonationOrder(orderId, null, rawPayload);
+// Mendukung panggilan processMidtransDonationWebhook dari midtransWebhookService.ts
+export async function processMidtransDonationWebhook(
+  payloadOrParams: {
+    orderId?: string;
+    order_id?: string;
+    paymentType?: string | null;
+    payment_type?: string | null;
+    transactionId?: string | null;
+    transaction_id?: string | null;
+    grossAmount?: string | number;
+    gross_amount?: string | number;
+  }
+) {
+  const raw = (payloadOrParams ?? {}) as Record<string, unknown>;
+  const orderId = String(raw.orderId ?? raw.order_id ?? '').trim();
+  const paymentType =
+    raw.paymentType !== undefined
+      ? (raw.paymentType as string | null)
+      : raw.payment_type
+        ? String(raw.payment_type)
+        : null;
+  const transactionId =
+    raw.transactionId !== undefined
+      ? (raw.transactionId as string | null)
+      : raw.transaction_id
+        ? String(raw.transaction_id)
+        : null;
+  const grossAmount = toNonNegInt(raw.grossAmount ?? raw.gross_amount, 0);
+
+  const existing = inFlightDonationSyncLocks.get(orderId);
+  if (existing) return existing;
+
+  const task = executeDonationSettlement({
+    orderId,
+    paymentType,
+    transactionId,
+    verifiedPaidFromWebhook: true,
+    webhookGrossAmount: grossAmount,
+  }).finally(() => {
+    inFlightDonationSyncLocks.delete(orderId);
+  });
+
+  inFlightDonationSyncLocks.set(orderId, task);
+  return task;
 }
+
+export const handleDonationWebhook = processMidtransDonationWebhook;

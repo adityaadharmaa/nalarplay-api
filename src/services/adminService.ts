@@ -1370,61 +1370,63 @@ export async function saveDonationConfigForAdmin(
 ): Promise<AdminDonationConfigResult> {
   const supabase = getSupabaseAdmin();
 
-  // Baca state DB & Storage secara paralel agar field opsional & creditedOrderIds tetap terjaga
-  const [dbReadRes, storageReadRes] = await Promise.allSettled([
-    supabase.from('server_crowdfunding').select('*').limit(1),
-    supabase.storage.from('game-assets').download('config/server-crowdfunding.json'),
-  ]);
+  // 1. Wajib baca baris aktif server_crowdfunding dari DB tanpa silent swallowing
+  const { data: existingDbRow, error: dbReadError } = await supabase
+    .from('server_crowdfunding')
+    .select('*')
+    .limit(1)
+    .maybeSingle();
 
-  let existingDbRow: Record<string, unknown> | null = null;
-  let dbTableAvailable = false;
-
-  if (dbReadRes.status === 'fulfilled') {
-    const { data, error } = dbReadRes.value;
-    if (!error) {
-      dbTableAvailable = true;
-      if (Array.isArray(data) && data.length > 0) {
-        existingDbRow = data[0] as Record<string, unknown>;
-      }
-    }
+  if (dbReadError) {
+    throw new DeveloperHttpError(
+      500,
+      `Gagal membaca tabel public.server_crowdfunding: ${dbReadError.message}`
+    );
   }
 
+  // Baca Storage JSON secara terpisah untuk mempertahankan creditedOrderIds
   let existingStorageJson: Record<string, unknown> = {};
-  if (
-    storageReadRes.status === 'fulfilled' &&
-    !storageReadRes.value.error &&
-    storageReadRes.value.data
-  ) {
-    try {
-      const rawText = await storageReadRes.value.data.text();
-      const parsed = JSON.parse(rawText);
+  try {
+    const { data: blob, error: storageErr } = await supabase.storage
+      .from('game-assets')
+      .download('config/server-crowdfunding.json');
+    if (!storageErr && blob) {
+      const parsed = JSON.parse(await blob.text());
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
         existingStorageJson = parsed as Record<string, unknown>;
       }
-    } catch {
-      existingStorageJson = {};
     }
+  } catch {
+    existingStorageJson = {};
   }
 
-  const baseSource = existingDbRow ?? existingStorageJson;
+  const rowObj = (existingDbRow ?? null) as Record<string, unknown> | null;
+  const baseSource = rowObj ?? existingStorageJson;
 
-  // 1. currentAmount
   const rawCurrent =
     input.currentAmount !== undefined ? input.currentAmount : input.current_amount;
   const currentAmount =
     rawCurrent !== undefined
       ? parseNonNegIntField(rawCurrent, 'currentAmount')
-      : toSafeNonNegInt(baseSource.current_amount ?? baseSource.currentAmount, 0);
+      : toSafeNonNegInt(
+          baseSource.current_amount ??
+            baseSource.collected_amount ??
+            baseSource.currentAmount,
+          0
+        );
 
-  // 2. supporterCount
   const rawSupporter =
     input.supporterCount !== undefined ? input.supporterCount : input.supporter_count;
   const supporterCount =
     rawSupporter !== undefined
       ? parseNonNegIntField(rawSupporter, 'supporterCount')
-      : toSafeNonNegInt(baseSource.supporter_count ?? baseSource.supporterCount, 0);
+      : toSafeNonNegInt(
+          baseSource.supporter_count ??
+            baseSource.supporters_count ??
+            baseSource.supporterCount,
+          0
+        );
 
-  // 3. targetAmount (>= 1000)
   const rawTarget =
     input.targetAmount !== undefined ? input.targetAmount : input.target_amount;
   let targetAmount: number;
@@ -1440,11 +1442,13 @@ export async function saveDonationConfigForAdmin(
   } else {
     targetAmount = Math.max(
       1000,
-      toSafeNonNegInt(baseSource.target_amount ?? baseSource.targetAmount, 1000000)
+      toSafeNonNegInt(
+        baseSource.target_amount ?? baseSource.goal_amount ?? baseSource.targetAmount,
+        1000000
+      )
     );
   }
 
-  // 4. title & description (opsional)
   let title =
     typeof baseSource.title === 'string' && baseSource.title.trim()
       ? baseSource.title.trim()
@@ -1476,7 +1480,6 @@ export async function saveDonationConfigForAdmin(
     description = cleanDesc;
   }
 
-  // 5. minAmount, bonusRatePer1000, presets (opsional)
   const rawMin = input.minAmount !== undefined ? input.minAmount : input.min_amount;
   let minAmount = Math.max(
     1000,
@@ -1534,7 +1537,6 @@ export async function saveDonationConfigForAdmin(
     presets = parsedPresets.slice(0, 8);
   }
 
-  // 6. milestones (array objek { amount, label })
   let milestones: AdminDonationMilestoneItem[];
   if (input.milestones !== undefined) {
     if (!Array.isArray(input.milestones) || input.milestones.length === 0) {
@@ -1597,7 +1599,75 @@ export async function saveDonationConfigForAdmin(
 
   const nowIso = new Date().toISOString();
 
-  // Pertahankan creditedOrderIds & recentDonations pada Storage JSON agar anti double-credit aman
+  // 2. Update/Insert ke public.server_crowdfunding menggunakan id baris aktif (tanpa hardcode 'default' atau 1)
+  if (rowObj && rowObj.id !== undefined && rowObj.id !== null) {
+    const existingKeys = new Set(Object.keys(rowObj));
+    const dbUpdatePayload: Record<string, unknown> = {};
+
+    if (existingKeys.has('current_amount')) dbUpdatePayload.current_amount = finalConfig.currentAmount;
+    if (existingKeys.has('collected_amount')) dbUpdatePayload.collected_amount = finalConfig.currentAmount;
+    if (existingKeys.has('target_amount')) dbUpdatePayload.target_amount = finalConfig.targetAmount;
+    if (existingKeys.has('goal_amount')) dbUpdatePayload.goal_amount = finalConfig.targetAmount;
+    if (existingKeys.has('supporter_count')) dbUpdatePayload.supporter_count = finalConfig.supporterCount;
+    if (existingKeys.has('supporters_count')) dbUpdatePayload.supporters_count = finalConfig.supporterCount;
+    if (existingKeys.has('title')) dbUpdatePayload.title = finalConfig.title;
+    if (existingKeys.has('description')) dbUpdatePayload.description = finalConfig.description;
+    if (existingKeys.has('min_amount')) dbUpdatePayload.min_amount = finalConfig.minAmount;
+    if (existingKeys.has('bonus_rate_per_1000')) dbUpdatePayload.bonus_rate_per_1000 = finalConfig.bonusRatePer1000;
+    if (existingKeys.has('presets')) dbUpdatePayload.presets = finalConfig.presets;
+    if (existingKeys.has('milestones')) dbUpdatePayload.milestones = finalConfig.milestones;
+    if (existingKeys.has('updated_at')) dbUpdatePayload.updated_at = nowIso;
+
+    if (Object.keys(dbUpdatePayload).length === 0) {
+      throw new DeveloperHttpError(
+        500,
+        `Skema kolom public.server_crowdfunding tidak dikenali (${Array.from(existingKeys).join(', ')}). Jalankan SQL migrasi kolom terlebih dahulu.`
+      );
+    }
+
+    const { data: updatedDbRow, error: dbUpdateError } = await supabase
+      .from('server_crowdfunding')
+      .update(dbUpdatePayload)
+      .eq('id', rowObj.id)
+      .select('*')
+      .single();
+
+    if (dbUpdateError || !updatedDbRow) {
+      throw new DeveloperHttpError(
+        500,
+        `Gagal meng-update public.server_crowdfunding: ${dbUpdateError?.message || 'baris tidak kembali'}`
+      );
+    }
+  } else {
+    // Tabel kosong: insert tanpa memaksa kolom id agar kompatibel dengan PK uuid, integer, maupun text default
+    const insertPayload: Record<string, unknown> = {
+      title: finalConfig.title,
+      description: finalConfig.description,
+      current_amount: finalConfig.currentAmount,
+      target_amount: finalConfig.targetAmount,
+      supporter_count: finalConfig.supporterCount,
+      min_amount: finalConfig.minAmount,
+      bonus_rate_per_1000: finalConfig.bonusRatePer1000,
+      presets: finalConfig.presets,
+      milestones: finalConfig.milestones,
+      updated_at: nowIso,
+    };
+
+    const { data: insertedDbRow, error: dbInsertError } = await supabase
+      .from('server_crowdfunding')
+      .insert(insertPayload)
+      .select('*')
+      .single();
+
+    if (dbInsertError || !insertedDbRow) {
+      throw new DeveloperHttpError(
+        500,
+        `Gagal menyisipkan konfigurasi ke public.server_crowdfunding: ${dbInsertError?.message || 'baris tidak kembali'}`
+      );
+    }
+  }
+
+  // 3. Sinkronkan juga cadangan Storage JSON (pertahankan creditedOrderIds)
   const preservedCreditedIds = Array.isArray(existingStorageJson.creditedOrderIds)
     ? existingStorageJson.creditedOrderIds.filter((id): id is string => typeof id === 'string')
     : [];
@@ -1618,85 +1688,22 @@ export async function saveDonationConfigForAdmin(
     updatedAt: nowIso,
   };
 
-  // Siapkan write DB server_crowdfunding
-  const writeDbPromise = (async () => {
-    if (!dbTableAvailable) return;
-
-    const fullPayload: Record<string, unknown> = {
-      title: finalConfig.title,
-      description: finalConfig.description,
-      current_amount: finalConfig.currentAmount,
-      target_amount: finalConfig.targetAmount,
-      supporter_count: finalConfig.supporterCount,
-      min_amount: finalConfig.minAmount,
-      bonus_rate_per_1000: finalConfig.bonusRatePer1000,
-      presets: finalConfig.presets,
-      milestones: finalConfig.milestones,
-      updated_at: nowIso,
-    };
-
-    if (existingDbRow && existingDbRow.id !== undefined && existingDbRow.id !== null) {
-      const existingKeys = new Set(Object.keys(existingDbRow));
-      const filteredUpdate: Record<string, unknown> = {};
-      for (const [k, v] of Object.entries(fullPayload)) {
-        if (existingKeys.has(k)) {
-          filteredUpdate[k] = v;
-        }
+  await supabase.storage
+    .from('game-assets')
+    .upload(
+      'config/server-crowdfunding.json',
+      JSON.stringify(storageDocument, null, 2),
+      {
+        contentType: 'application/json',
+        upsert: true,
+        cacheControl: '10',
       }
-      const { error } = await supabase
-        .from('server_crowdfunding')
-        .update(filteredUpdate)
-        .eq('id', existingDbRow.id);
+    )
+    .catch(() => null);
 
-      if (error) {
-        throw new DeveloperHttpError(
-          500,
-          `Gagal memperbarui tabel server_crowdfunding: ${error.message}`
-        );
-      }
-    } else {
-      const { error } = await supabase
-        .from('server_crowdfunding')
-        .upsert({ id: 'default', ...fullPayload }, { onConflict: 'id' });
-
-      if (error) {
-        throw new DeveloperHttpError(
-          500,
-          `Gagal menyimpan ke tabel server_crowdfunding: ${error.message}`
-        );
-      }
-    }
-  })();
-
-  // Siapkan write Storage game-assets/config/server-crowdfunding.json
-  const writeStoragePromise = (async () => {
-    const { error } = await supabase.storage
-      .from('game-assets')
-      .upload(
-        'config/server-crowdfunding.json',
-        JSON.stringify(storageDocument, null, 2),
-        {
-          contentType: 'application/json',
-          upsert: true,
-          cacheControl: '10',
-        }
-      );
-
-    if (error) {
-      throw new DeveloperHttpError(
-        500,
-        `Gagal memperbarui config/server-crowdfunding.json: ${error.message}`
-      );
-    }
-  })();
-
-  // Jalankan update DB & Storage secara paralel
-  await Promise.all([writeDbPromise, writeStoragePromise]);
-
-  // Invalidasi TTL cache GET /donation/config agar tab Komunitas langsung terbarui
-  for (const cachePrefix of ["donation:","donation:config"]) {
-    invalidateCache(cachePrefix);
-  }
+  // 4. Hapus seluruh TTL cache GET /donation/config
+  invalidateCache('donation:');
+  invalidateCache('donation:config');
 
   return finalConfig;
 }
