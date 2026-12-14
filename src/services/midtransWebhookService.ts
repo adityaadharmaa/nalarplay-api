@@ -11,6 +11,7 @@ export async function processMidtransNotification(payload: MidtransNotificationP
   const orderId = payload.order_id.trim();
   const state = normalizeMidtransStatus(payload.transaction_status, payload.fraud_status);
   const grossAmountIdr = Math.round(Number(payload.gross_amount || 0));
+  const resolvedChannel = payload.payment_type || 'snap';
 
   // 1. Routing Donasi Server (Prefix: NP-DON-*)
   if (orderId.startsWith('NP-DON-')) {
@@ -18,7 +19,7 @@ export async function processMidtransNotification(payload: MidtransNotificationP
       const { data, error } = await supabase.rpc('credit_server_donation_by_order_id', {
         p_order_id: orderId,
         p_transaction_id: payload.transaction_id ?? null,
-        p_payment_type: payload.payment_type ?? 'qris',
+        p_payment_type: resolvedChannel,
         p_raw_payload: payload,
       });
 
@@ -27,6 +28,7 @@ export async function processMidtransNotification(payload: MidtransNotificationP
           domain: 'server_donation',
           orderId,
           state,
+          paymentChannel: resolvedChannel,
           method: 'rpc',
           result: data,
         };
@@ -39,6 +41,7 @@ export async function processMidtransNotification(payload: MidtransNotificationP
         domain: 'server_donation',
         orderId,
         state,
+        paymentChannel: resolvedChannel,
         method: 'fallback',
       };
     }
@@ -53,15 +56,15 @@ export async function processMidtransNotification(payload: MidtransNotificationP
       .eq('order_id', orderId)
       .neq('status', 'paid');
 
-    return { domain: 'server_donation', orderId, state, method: 'status_update' };
+    return { domain: 'server_donation', orderId, state, paymentChannel: resolvedChannel, method: 'status_update' };
   }
 
-  // 2. Routing Top-Up Berlian (Prefix: NP-MID-* atau default topup)
+  // 2. Routing Top-Up Berlian (Prefix: NP-MID-* atau default topup — mendukung VA, E-Wallet, QRIS, Kartu Kredit)
   if (state === 'paid') {
     const res = await creditTopupIdempotent({
       orderId,
       gatewayRefId: payload.transaction_id ?? null,
-      paymentChannel: payload.payment_type ?? 'qris',
+      paymentChannel: resolvedChannel,
       rawPayload: payload,
     });
 
@@ -69,6 +72,7 @@ export async function processMidtransNotification(payload: MidtransNotificationP
       domain: 'topup',
       orderId,
       state,
+      paymentChannel: resolvedChannel,
       method: res.method,
       result: res.data,
     };
@@ -78,15 +82,15 @@ export async function processMidtransNotification(payload: MidtransNotificationP
     .from('topup_transactions')
     .update({
       status: state === 'pending' ? 'pending' : 'failed',
-      payment_channel: payload.payment_type ?? 'qris',
+      payment_channel: resolvedChannel,
       gateway_ref_id: payload.transaction_id ?? null,
       raw_webhook: payload,
       updated_at: new Date().toISOString(),
     })
     .eq('order_id', orderId)
-    .neq('status', 'paid');
+    .not('status', 'in', '("paid","credited")');
 
-  return { domain: 'topup', orderId, state, method: 'status_update' };
+  return { domain: 'topup', orderId, state, paymentChannel: resolvedChannel, method: 'status_update' };
 }
 
 async function fallbackCreditServerDonation(

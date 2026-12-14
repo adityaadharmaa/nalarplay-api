@@ -60,7 +60,13 @@ export function normalizeMidtransStatus(
   }
 
   if (transactionStatus === 'capture') {
-    return !fraudStatus || fraudStatus === 'accept' ? 'paid' : 'failed';
+    if (!fraudStatus || fraudStatus === 'accept') {
+      return 'paid';
+    }
+    if (fraudStatus === 'challenge') {
+      return 'pending';
+    }
+    return 'failed';
   }
 
   if (transactionStatus === 'pending' || transactionStatus === 'authorize') {
@@ -78,6 +84,7 @@ export interface MidtransChargeParams {
   customerName?: string;
   customerEmail?: string;
   finishUrl?: string;
+  enabledPayments?: string[];
 }
 
 export interface MidtransChargeResult {
@@ -90,74 +97,49 @@ export interface MidtransChargeResult {
   expiresAt: string | null;
 }
 
-export async function createMidtransQrisCheckout(
+export async function createMidtransSnapCheckout(
   params: MidtransChargeParams
 ): Promise<MidtransChargeResult> {
   const authHeader = getMidtransAuthHeader();
-  const useCoreQris = process.env.MIDTRANS_USE_CORE_QRIS === 'true';
+  const snapBase = getMidtransSnapBaseUrl();
 
-  if (useCoreQris) {
-    const coreBase = getMidtransCoreBaseUrl();
-    const coreResponse = await fetch(`${coreBase}/v2/charge`, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        Authorization: authHeader,
+  const payload: Record<string, unknown> = {
+    transaction_details: {
+      order_id: params.orderId,
+      gross_amount: params.grossAmountIdr,
+    },
+    credit_card: {
+      secure: true,
+    },
+    item_details: [
+      {
+        id: params.itemId,
+        price: params.grossAmountIdr,
+        quantity: 1,
+        name: params.itemName.slice(0, 50),
       },
-      body: JSON.stringify({
-        payment_type: 'qris',
-        transaction_details: {
-          order_id: params.orderId,
-          gross_amount: params.grossAmountIdr,
-        },
-        item_details: [
-          {
-            id: params.itemId,
-            price: params.grossAmountIdr,
-            quantity: 1,
-            name: params.itemName.slice(0, 50),
-          },
-        ],
-        customer_details: {
-          first_name: (params.customerName || 'Player NalarPlay').slice(0, 50),
-          email: params.customerEmail || 'player@nalarplay.tech',
-        },
-        custom_expiry: {
-          expiry_duration: 15,
-          unit: 'minute',
-        },
-      }),
-    });
+    ],
+    customer_details: {
+      first_name: (params.customerName || 'Player NalarPlay').slice(0, 50),
+      email: params.customerEmail || 'player@nalarplay.tech',
+    },
+    expiry: {
+      duration: 15,
+      unit: 'minutes',
+    },
+  };
 
-    const coreData = (await coreResponse.json()) as {
-      status_code?: string;
-      transaction_id?: string;
-      qr_string?: string;
-      expiry_time?: string;
-      actions?: Array<{ name?: string; url?: string }>;
-    };
-
-    if (coreResponse.ok && (coreData.status_code === '201' || coreData.status_code === '200')) {
-      const qrAction = coreData.actions?.find((a) => a.name === 'generate-qr-code');
-      const expiresAt = coreData.expiry_time
-        ? new Date(coreData.expiry_time.replace(' ', 'T') + '+07:00').toISOString()
-        : new Date(Date.now() + 15 * 60 * 1000).toISOString();
-
-      return {
-        checkoutMode: 'qris',
-        transactionId: coreData.transaction_id ?? null,
-        qrString: coreData.qr_string ?? null,
-        qrUrl: qrAction?.url ?? null,
-        snapToken: null,
-        redirectUrl: null,
-        expiresAt,
-      };
-    }
+  // Tidak membatasi enabled_payments secara default agar seluruh channel aktif (VA, E-Wallet, QRIS, Kartu Kredit) tampil
+  if (Array.isArray(params.enabledPayments) && params.enabledPayments.length > 0) {
+    payload.enabled_payments = params.enabledPayments;
   }
 
-  // Default: Midtrans Snap QRIS (aktif bawaan di semua akun Sandbox & Production)
-  const snapBase = getMidtransSnapBaseUrl();
+  if (params.finishUrl) {
+    payload.callbacks = {
+      finish: params.finishUrl,
+    };
+  }
+
   const snapResponse = await fetch(`${snapBase}/snap/v1/transactions`, {
     method: 'POST',
     headers: {
@@ -165,46 +147,21 @@ export async function createMidtransQrisCheckout(
       'Content-Type': 'application/json',
       Authorization: authHeader,
     },
-    body: JSON.stringify({
-      transaction_details: {
-        order_id: params.orderId,
-        gross_amount: params.grossAmountIdr,
-      },
-      enabled_payments: ['other_qris', 'gopay', 'shopeepay'],
-      item_details: [
-        {
-          id: params.itemId,
-          price: params.grossAmountIdr,
-          quantity: 1,
-          name: params.itemName.slice(0, 50),
-        },
-      ],
-      customer_details: {
-        first_name: (params.customerName || 'Player NalarPlay').slice(0, 50),
-        email: params.customerEmail || 'player@nalarplay.tech',
-      },
-      expiry: {
-        duration: 15,
-        unit: 'minutes',
-      },
-      ...(params.finishUrl
-        ? {
-            callbacks: {
-              finish: params.finishUrl,
-            },
-          }
-        : {}),
-    }),
+    body: JSON.stringify(payload),
   });
 
   const snapData = (await snapResponse.json()) as {
     token?: string;
     redirect_url?: string;
     error_messages?: string[];
+    status_message?: string;
   };
 
   if (!snapResponse.ok || !snapData.token) {
-    const errMsg = snapData.error_messages?.join(', ') || 'Gagal membuat transaksi Midtrans Snap';
+    const errMsg =
+      snapData.error_messages?.join(', ') ||
+      snapData.status_message ||
+      'Gagal membuat transaksi Midtrans Snap';
     throw new Error(errMsg);
   }
 
@@ -218,6 +175,9 @@ export async function createMidtransQrisCheckout(
     expiresAt: new Date(Date.now() + 15 * 60 * 1000).toISOString(),
   };
 }
+
+// Alias kompatibilitas jika modul lain masih memanggil nama lama
+export const createMidtransQrisCheckout = createMidtransSnapCheckout;
 
 export interface MidtransStatusResponse {
   status_code: string;

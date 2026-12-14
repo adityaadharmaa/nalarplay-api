@@ -34,14 +34,16 @@ topupRoutes.post('/create', requireAuth, async (c) => {
 
   try {
     const order = await createTopupOrder(user, body);
-    const resolvedPaymentUrl = order.redirectUrl || order.qrUrl || null;
     return c.json({
       ok: true,
       order,
       orderId: order.orderId,
+      checkoutMode: order.checkoutMode,
       snapToken: order.snapToken,
       redirectUrl: order.redirectUrl,
-      paymentUrl: resolvedPaymentUrl,
+      paymentUrl: order.redirectUrl,
+      qrUrl: null,
+      qrString: null,
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'Gagal membuat checkout top-up';

@@ -1,7 +1,7 @@
 import type { User } from '@supabase/supabase-js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import {
-  createMidtransQrisCheckout,
+  createMidtransSnapCheckout,
   fetchMidtransTransactionStatus,
   normalizeMidtransStatus,
 } from '../lib/midtrans.js';
@@ -133,7 +133,7 @@ export async function creditTopupIdempotent(params: {
   rawPayload?: unknown;
 }) {
   const supabase = getSupabaseAdmin();
-  const { orderId, gatewayRefId = null, paymentChannel = 'qris', rawPayload = null } = params;
+  const { orderId, gatewayRefId = null, paymentChannel = 'snap', rawPayload = null } = params;
 
   const rpcAttempts: Array<Record<string, unknown>> = [
     {
@@ -232,26 +232,27 @@ export async function createTopupOrder(
     input.customerName ||
     (typeof user.user_metadata?.full_name === 'string' ? user.user_metadata.full_name : undefined);
 
-  const checkout = await createMidtransQrisCheckout({
+  const finishUrl = `https://nalarplay.tech/?topup=finish&order_id=${encodeURIComponent(orderId)}`;
+
+  const checkout = await createMidtransSnapCheckout({
     orderId,
     grossAmountIdr,
     itemId: selected.id,
     itemName: `${selected.name} (${totalDiamonds} Berlian)`,
     customerName: resolvedName,
     customerEmail: resolvedEmail || undefined,
-    finishUrl: `https://nalarplay.tech/?topup=finish&order_id=${encodeURIComponent(orderId)}`,
+    finishUrl,
   });
 
-  const paymentChannel = checkout.checkoutMode === 'qris' ? 'qris' : 'snap_hybrid';
-  const gatewayRefId = checkout.transactionId || checkout.snapToken || orderId;
-  const paymentUrl = checkout.qrUrl || checkout.redirectUrl || '';
+  const gatewayRefId = checkout.snapToken || orderId;
+  const paymentUrl = checkout.redirectUrl || '';
 
   const { error: insertError } = await supabase.from('topup_transactions').insert({
     order_id: orderId,
     user_id: user.id,
     user_email: resolvedEmail,
     provider: 'midtrans',
-    payment_channel: paymentChannel,
+    payment_channel: 'snap',
     package_name: selected.name,
     amount_idr: grossAmountIdr,
     coins_amount: Math.round(selected.diamonds),
@@ -274,9 +275,9 @@ export async function createTopupOrder(
     totalDiamonds,
     amountIdr: grossAmountIdr,
     status: 'pending',
-    checkoutMode: checkout.checkoutMode,
-    qrString: checkout.qrString,
-    qrUrl: checkout.qrUrl,
+    checkoutMode: 'snap',
+    qrString: null,
+    qrUrl: null,
     snapToken: checkout.snapToken,
     redirectUrl: checkout.redirectUrl,
     expiresAt: checkout.expiresAt,
@@ -304,7 +305,6 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
   const targetUserId = String(tx.user_id || user.id);
   const totalOrderDiamonds = Number(tx.coins_amount ?? 0) + Number(tx.bonus_coins ?? 0);
 
-  // Jika status transaksi sudah credited/paid di database, langsung query saldo asli dari profiles
   if (tx.status === 'paid' || tx.status === 'credited') {
     const wallet = await getUserBalances(targetUserId);
     return {
@@ -337,11 +337,10 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
     await creditTopupIdempotent({
       orderId,
       gatewayRefId: midtransStatus.transaction_id ?? tx.gateway_ref_id ?? null,
-      paymentChannel: midtransStatus.payment_type ?? tx.payment_channel ?? 'qris',
+      paymentChannel: midtransStatus.payment_type ?? tx.payment_channel ?? 'snap',
       rawPayload: midtransStatus,
     });
 
-    // Query langsung SELECT diamonds, coins FROM profiles WHERE id = targetUserId setelah RPC selesai
     const wallet = await getUserBalances(targetUserId);
     return {
       orderId,
@@ -357,6 +356,7 @@ export async function syncTopupOrder(user: User, rawOrderId: string) {
       .from('topup_transactions')
       .update({
         status: 'failed',
+        payment_channel: midtransStatus.payment_type ?? tx.payment_channel ?? 'snap',
         gateway_ref_id: midtransStatus.transaction_id ?? tx.gateway_ref_id ?? null,
         raw_webhook: midtransStatus,
         updated_at: new Date().toISOString(),
