@@ -3,6 +3,7 @@ export type DeveloperApplicationStatus = 'pending' | 'approved' | 'rejected';
 
 export interface CreateSignedUploadInput {
   userId: string;
+  userEmail?: string | null;
   fileName: string;
   contentType?: string;
   fileSize?: number;
@@ -36,6 +37,7 @@ export interface DeveloperApplicationItem {
 
 export interface ApplyDeveloperInput {
   userId: string;
+  userEmail?: string | null;
   studioName: string;
   portfolioUrl?: string;
   gameConcept: string;

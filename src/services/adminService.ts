@@ -1,51 +1,69 @@
-import { getOrLoadCached, invalidateCache } from '../lib/ttlCache.js';
 import { getSupabaseAdmin } from '../lib/supabase.js';
+import { getOrLoadCached, invalidateCache } from '../lib/ttlCache.js';
 import { DeveloperHttpError, mapDeveloperApplicationRow } from './developerService.js';
 import type { AdminDeveloperApplicationItem } from '../types/developer.js';
 
-function isAdminRowActive(row: Record<string, unknown>): boolean {
-  if ('is_active' in row && row.is_active === false) return false;
-  if ('active' in row && row.active === false) return false;
-  if (
-    'status' in row &&
-    typeof row.status === 'string' &&
-    row.status.trim().length > 0 &&
-    row.status.trim().toLowerCase() !== 'active'
-  ) {
+async function checkAdminEmailInDb(normalizedEmail: string): Promise<boolean> {
+  const supabase = getSupabaseAdmin();
+  const { data, error } = await supabase
+    .from('admin_users')
+    .select('email, is_active')
+    .eq('email', normalizedEmail)
+    .eq('is_active', true)
+    .maybeSingle();
+
+  if (error || !data) {
     return false;
   }
-  return true;
+
+  return (
+    typeof data.email === 'string' &&
+    data.email.trim().toLowerCase() === normalizedEmail &&
+    data.is_active === true
+  );
 }
 
-export async function isAdminUser(userId: string): Promise<boolean> {
-  if (!userId || typeof userId !== 'string') return false;
-  return getOrLoadCached<boolean>(`admin:check:${userId}`, 60_000, async () => {
-  if (!userId || typeof userId !== 'string') return false;
-  const supabase = getSupabaseAdmin();
+export async function isAdminUser(
+  email?: string | null,
+  fallbackUserId?: string | null
+): Promise<boolean> {
+  const cleanEmail = typeof email === 'string' ? email.trim().toLowerCase() : '';
 
-  // Cek kolom user_id terlebih dahulu; fallback ke kolom id jika skema admin_users memakai id
-  const byUserId = await supabase
-    .from('admin_users')
-    .select('*')
-    .eq('user_id', userId)
-    .maybeSingle();
-
-  if (!byUserId.error) {
-    if (!byUserId.data) return false;
-    return isAdminRowActive(byUserId.data as Record<string, unknown>);
+  if (cleanEmail) {
+    return getOrLoadCached<boolean>(`admin:check:email:${cleanEmail}`, 60_000, () =>
+      checkAdminEmailInDb(cleanEmail)
+    );
   }
 
-  const byId = await supabase
-    .from('admin_users')
-    .select('*')
-    .eq('id', userId)
-    .maybeSingle();
-
-  if (!byId.error && byId.data) {
-    return isAdminRowActive(byId.data as Record<string, unknown>);
+  const cleanUserId = typeof fallbackUserId === 'string' ? fallbackUserId.trim() : '';
+  if (!cleanUserId) {
+    return false;
   }
 
-  return false;
+  // Fallback jika klaim email kosong pada JWT: resolusi email dari profiles / Auth lalu cocokkan ke admin_users
+  return getOrLoadCached<boolean>(`admin:check:uid:${cleanUserId}`, 60_000, async () => {
+    const supabase = getSupabaseAdmin();
+    const { data: prof } = await supabase
+      .from('profiles')
+      .select('email')
+      .eq('id', cleanUserId)
+      .maybeSingle();
+
+    let resolvedEmail = typeof prof?.email === 'string' ? prof.email.trim().toLowerCase() : '';
+
+    if (!resolvedEmail) {
+      const { data: authData } = await supabase.auth.admin.getUserById(cleanUserId);
+      resolvedEmail =
+        typeof authData?.user?.email === 'string'
+          ? authData.user.email.trim().toLowerCase()
+          : '';
+    }
+
+    if (!resolvedEmail) {
+      return false;
+    }
+
+    return checkAdminEmailInDb(resolvedEmail);
   });
 }
 
@@ -113,7 +131,6 @@ export async function listDeveloperApplicationsForAdmin(rawStatus?: string): Pro
       }
     }
 
-    // Lengkapi email dari Supabase Auth jika kolom email belum ada/kosong di tabel profiles
     const missingEmailIds = userIds.filter((uid) => !profileMap.get(uid)?.email).slice(0, 50);
     if (missingEmailIds.length > 0) {
       await Promise.all(
@@ -249,7 +266,7 @@ export async function reviewDeveloperApplication(params: {
     }
   }
 
-  invalidateCache('dev:role:');
+  invalidateCache('admin:check:');
   return {
     action: params.action,
     application: mapDeveloperApplicationRow(updatedRow as Record<string, unknown>),

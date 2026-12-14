@@ -14,7 +14,7 @@ export const developerRoutes = new Hono<AppEnv>();
 developerRoutes.get('/application', requireAuth, async (c) => {
   try {
     const user = c.get('user');
-    const result = await getDeveloperApplicationStatus(user.id);
+    const result = await getDeveloperApplicationStatus(user.id, user.email ?? null);
     return c.json({
       ok: true,
       role: result.role,
@@ -47,6 +47,7 @@ developerRoutes.post('/apply', requireAuth, async (c) => {
 
     const application = await applyAsDeveloper({
       userId: user.id,
+      userEmail: user.email ?? null,
       studioName: typeof body.studioName === 'string' ? body.studioName : '',
       portfolioUrl: typeof body.portfolioUrl === 'string' ? body.portfolioUrl : undefined,
       gameConcept: typeof body.gameConcept === 'string' ? body.gameConcept : '',
@@ -88,6 +89,7 @@ developerRoutes.post('/upload-url', requireAuth, async (c) => {
 
     const result = await createDeveloperSignedUploadUrl({
       userId: user.id,
+      userEmail: user.email ?? null,
       fileName: body.fileName,
       contentType: body.contentType,
       fileSize: typeof body.fileSize === 'number' ? body.fileSize : undefined,

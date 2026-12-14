@@ -10,10 +10,10 @@ import type { AppEnv } from '../types/hono.js';
 
 export const adminRoutes = new Hono<AppEnv>();
 
-// Middleware wajib autentikasi + terdaftar aktif di public.admin_users
+// Middleware wajib autentikasi + email user aktif di public.admin_users
 adminRoutes.use('*', requireAuth, async (c, next) => {
   const user = c.get('user');
-  const admin = await isAdminUser(user.id);
+  const admin = await isAdminUser(user.email ?? null, user.id);
   if (!admin) {
     return c.json(
       {

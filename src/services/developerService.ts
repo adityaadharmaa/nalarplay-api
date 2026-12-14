@@ -44,13 +44,14 @@ export function mapDeveloperApplicationRow(
 }
 
 export async function getUserRoleAndAdminStatus(
-  userId: string
+  userId: string,
+  userEmail?: string | null
 ): Promise<{ role: string; isAdmin: boolean }> {
   const supabase = getSupabaseAdmin();
 
   const [profileRes, isAdmin] = await Promise.all([
     supabase.from('profiles').select('role').eq('id', userId).maybeSingle(),
-    isAdminUser(userId),
+    isAdminUser(userEmail ?? null, userId),
   ]);
 
   const rawRole = profileRes.data?.role;
@@ -62,7 +63,10 @@ export async function getUserRoleAndAdminStatus(
   return { role, isAdmin };
 }
 
-export async function getDeveloperApplicationStatus(userId: string): Promise<{
+export async function getDeveloperApplicationStatus(
+  userId: string,
+  userEmail?: string | null
+): Promise<{
   role: string;
   isAdmin: boolean;
   application: DeveloperApplicationItem | null;
@@ -70,7 +74,7 @@ export async function getDeveloperApplicationStatus(userId: string): Promise<{
   const supabase = getSupabaseAdmin();
 
   const [access, appRes] = await Promise.all([
-    getUserRoleAndAdminStatus(userId),
+    getUserRoleAndAdminStatus(userId, userEmail),
     supabase
       .from('developer_applications')
       .select('*')
@@ -142,7 +146,7 @@ export async function applyAsDeveloper(
     }
   }
 
-  const currentStatus = await getDeveloperApplicationStatus(input.userId);
+  const currentStatus = await getDeveloperApplicationStatus(input.userId, input.userEmail);
 
   if (currentStatus.role === 'developer') {
     throw new DeveloperHttpError(400, 'Akun Anda sudah terverifikasi sebagai Developer.');
@@ -206,8 +210,8 @@ function sanitizeFileName(raw: string): string {
 export async function createDeveloperSignedUploadUrl(
   input: CreateSignedUploadInput
 ): Promise<SignedUploadResult> {
-  // Perketat akses: hanya profiles.role === 'developer' atau admin aktif
-  const access = await getUserRoleAndAdminStatus(input.userId);
+  // Perketat akses: hanya profiles.role === 'developer' atau admin aktif (berdasarkan email JWT)
+  const access = await getUserRoleAndAdminStatus(input.userId, input.userEmail);
   if (access.role !== 'developer' && !access.isAdmin) {
     throw new DeveloperHttpError(
       403,
