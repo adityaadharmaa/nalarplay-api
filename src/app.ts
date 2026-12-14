@@ -5,6 +5,8 @@ import { healthRoutes } from './routes/health.js';
 import { webhookRoutes } from './routes/webhooks.js';
 import { topupRoutes } from './routes/topup.js';
 import { walletRoutes } from './routes/wallet.js';
+import { donationRoutes } from './routes/donation.js';
+import { developerRoutes } from './routes/developer.js';
 
 export const app = new Hono();
 
@@ -23,6 +25,8 @@ app.route('/health', healthRoutes);
 app.route('/webhooks', webhookRoutes);
 app.route('/topup', topupRoutes);
 app.route('/wallet', walletRoutes);
+app.route('/donation', donationRoutes);
+app.route('/developer', developerRoutes);
 
 app.notFound((c) => {
   return c.json({ ok: false, error: 'Endpoint tidak ditemukan' }, 404);
