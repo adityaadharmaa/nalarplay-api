@@ -52,7 +52,17 @@ const inFlightDonationSyncLocks = new Map<string, Promise<Record<string, unknown
 function toNonNegInt(val: unknown, fallback = 0): number {
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.floor(n));
+  return Math.max(0, Math.round(n));
+}
+
+function parseStrictPositiveInt(raw: unknown): number | null {
+  if (raw === null || raw === undefined || typeof raw === 'boolean') return null;
+  if (typeof raw === 'string' && raw.trim() === '') return null;
+  const num = Number(raw);
+  if (!Number.isFinite(num)) return null;
+  const rounded = Math.round(num);
+  if (!Number.isSafeInteger(rounded) || rounded <= 0) return null;
+  return rounded;
 }
 
 function checkPaidStatus(txStatusRaw: unknown, fraudStatusRaw?: unknown): boolean {
@@ -249,29 +259,9 @@ async function requestMidtransSnapDonation(params: {
   donorEmail: string;
   finishRedirectUrl: string;
 }): Promise<{ token: string; redirectUrl: string }> {
-  const libAny = midtransLib as Record<string, unknown>;
-
-  if (typeof libAny.createMidtransSnapCheckout === 'function') {
-    const res = (await (
-      libAny.createMidtransSnapCheckout as (
-        arg: Record<string, unknown>
-      ) => Promise<Record<string, unknown>>
-    )({
-      orderId: params.orderId,
-      grossAmount: params.amountIdr,
-      itemId: 'server-donation',
-      itemName: `Donasi Server NalarPlay (Rp${params.amountIdr.toLocaleString('id-ID')})`,
-      customerName: params.donorName,
-      customerEmail: params.donorEmail,
-      finishRedirectUrl: params.finishRedirectUrl,
-      callbackFinishUrl: params.finishRedirectUrl,
-    })) as Record<string, unknown>;
-
-    const token = String(res.token ?? res.snapToken ?? '');
-    const redirectUrl = String(res.redirect_url ?? res.redirectUrl ?? '');
-    if (token && redirectUrl) {
-      return { token, redirectUrl };
-    }
+  const grossAmount = Math.round(Number(params.amountIdr));
+  if (!Number.isSafeInteger(grossAmount) || grossAmount <= 0) {
+    throw new DonationHttpError(400, 'Nominal gross_amount Midtrans tidak valid.');
   }
 
   const serverKey = (process.env.MIDTRANS_SERVER_KEY || '').trim();
@@ -295,14 +285,14 @@ async function requestMidtransSnapDonation(params: {
     body: JSON.stringify({
       transaction_details: {
         order_id: params.orderId,
-        gross_amount: params.amountIdr,
+        gross_amount: grossAmount,
       },
       item_details: [
         {
           id: 'server-donation',
-          price: params.amountIdr,
+          price: grossAmount,
           quantity: 1,
-          name: `Donasi Server NalarPlay (Rp${params.amountIdr.toLocaleString('id-ID')})`.slice(
+          name: `Donasi Server NalarPlay (Rp${grossAmount.toLocaleString('id-ID')})`.slice(
             0,
             50
           ),
@@ -340,7 +330,10 @@ export async function createDonationOrder(
     | {
         userId?: string | null;
         amountIdr?: unknown;
+        amount_idr?: unknown;
         amount?: unknown;
+        gross_amount?: unknown;
+        grossAmount?: unknown;
         donorName?: unknown;
         donorEmail?: unknown;
         message?: unknown;
@@ -354,12 +347,30 @@ export async function createDonationOrder(
     maybeUserId ??
     null;
 
-  const rawAmount = params.amountIdr !== undefined ? params.amountIdr : params.amount;
-  const amountIdr = Math.floor(Number(rawAmount));
-  if (!Number.isFinite(amountIdr) || amountIdr < 2000 || amountIdr > 50_000_000) {
+  // Baca nominal dari semua variasi key & pastikan integer positif valid >= minAmount
+  const rawCandidate =
+    params.amountIdr ??
+    params.amount_idr ??
+    params.amount ??
+    params.gross_amount ??
+    params.grossAmount;
+
+  const amountIdr = parseStrictPositiveInt(rawCandidate);
+  if (amountIdr === null) {
     throw new DonationHttpError(
       400,
-      'Nominal donasi wajib antara Rp2.000 hingga Rp50.000.000.'
+      'Nominal donasi tidak valid. Wajib berupa bilangan bulat positif.'
+    );
+  }
+
+  const cfRow = await fetchActiveCrowdfundingRow();
+  const activeCfg = mapCrowdfundingRow(cfRow ?? {});
+  const minAmount = Math.max(1000, activeCfg.minAmount);
+
+  if (amountIdr < minAmount || amountIdr > 50_000_000) {
+    throw new DonationHttpError(
+      400,
+      `Nominal donasi minimal Rp${minAmount.toLocaleString('id-ID')} dan maksimal Rp50.000.000.`
     );
   }
 
@@ -376,7 +387,10 @@ export async function createDonationOrder(
       ? params.message.trim().slice(0, 240)
       : null;
 
-  const bonusDiamonds = Math.max(0, Math.floor(amountIdr / 1000));
+  const bonusDiamonds = Math.max(
+    0,
+    Math.floor((amountIdr / 1000) * activeCfg.bonusRatePer1000)
+  );
   const orderId = `NP-DON-${Date.now()}-${Math.floor(100 + Math.random() * 900)}`;
   const finishRedirectUrl = `https://nalarplay.tech/?donation=finish&order_id=${encodeURIComponent(orderId)}`;
 
@@ -391,7 +405,6 @@ export async function createDonationOrder(
   const supabase = getSupabaseAdmin();
   const nowIso = new Date().toISOString();
 
-  // Deteksi kolom aktual server_donations agar insert selalu cocok
   const { data: sampleRow } = await supabase
     .from('server_donations')
     .select('*')
@@ -432,7 +445,6 @@ export async function createDonationOrder(
     .insert(payloadToInsert);
 
   if (insertError) {
-    // Fallback minimal kolom standar
     const minimalRecord: Record<string, unknown> = {
       order_id: orderId,
       user_id: userId,
@@ -676,6 +688,9 @@ async function executeDonationSettlement(params: {
   const nextCurrent = prevCurrent + amountIdr;
   const nextSupporters = prevSupporters + 1;
   const nextMilestones = buildMilestonesFromRow(cfRow ?? {}, nextCurrent);
+  const m1 = nextMilestones[0] ?? { amount: 250000, label: 'Server Hosting & Domain' };
+  const m2 = nextMilestones[1] ?? { amount: 600000, label: 'Upgrade Database & CDN' };
+  const m3 = nextMilestones[2] ?? { amount: 1000000, label: 'Server Multiplayer Realtime' };
 
   let updatedCfRow: Record<string, unknown> | null = null;
   if (cfRow && cfRow.id !== undefined && cfRow.id !== null) {
@@ -686,6 +701,12 @@ async function executeDonationSettlement(params: {
     if (keys.has('supporter_count')) cfPatch.supporter_count = nextSupporters;
     if (keys.has('supporters_count')) cfPatch.supporters_count = nextSupporters;
     if (keys.has('milestones')) cfPatch.milestones = nextMilestones;
+    if (keys.has('milestone_1_idr')) cfPatch.milestone_1_idr = m1.amount;
+    if (keys.has('milestone_1_label')) cfPatch.milestone_1_label = m1.label;
+    if (keys.has('milestone_2_idr')) cfPatch.milestone_2_idr = m2.amount;
+    if (keys.has('milestone_2_label')) cfPatch.milestone_2_label = m2.label;
+    if (keys.has('milestone_3_idr')) cfPatch.milestone_3_idr = m3.amount;
+    if (keys.has('milestone_3_label')) cfPatch.milestone_3_label = m3.label;
     if (keys.has('updated_at')) cfPatch.updated_at = nowIso;
 
     const { data: upData, error: upErr } = await supabase
@@ -714,6 +735,12 @@ async function executeDonationSettlement(params: {
           target_idr: 1000000,
           supporter_count: nextSupporters,
           milestones: nextMilestones,
+          milestone_1_idr: m1.amount,
+          milestone_1_label: m1.label,
+          milestone_2_idr: m2.amount,
+          milestone_2_label: m2.label,
+          milestone_3_idr: m3.amount,
+          milestone_3_label: m3.label,
           updated_at: nowIso,
         },
         { onConflict: 'id' }
