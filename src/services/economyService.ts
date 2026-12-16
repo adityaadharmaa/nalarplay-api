@@ -286,21 +286,26 @@ export async function claimDailyCheckin(userId: string) {
       throw new EconomyHttpError(404, 'Profil pemain tidak ditemukan.');
     }
 
-    const nextCoins = toNonNegInt(prof.coins, 0) + rewardCoins;
     const nowIso = new Date().toISOString();
 
-    const { error: upErr } = await supabase
-      .from('profiles')
-      .update({
-        coins: nextCoins,
-        updated_at: nowIso,
-      })
-      .eq('id', userId);
+    let rpcRes = await supabase.rpc('add_game_coins', {
+      p_user_id: userId,
+      p_coins: rewardCoins,
+      p_game_slug: `checkin-${witaDate}`,
+    });
 
-    if (upErr) {
+    if (rpcRes.error) {
+      rpcRes = await supabase.rpc('add_game_coins', {
+        p_user_id: userId,
+        p_coins: rewardCoins,
+        p_game_slug: 'juragan-ojol',
+      });
+    }
+
+    if (rpcRes.error) {
       throw new EconomyHttpError(
         500,
-        `Gagal menambahkan Koin absen harian: ${upErr.message}`
+        `Gagal menambahkan Koin absen harian: ${rpcRes.error.message}`
       );
     }
 

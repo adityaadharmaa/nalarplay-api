@@ -222,21 +222,26 @@ export async function claimUserDailyMission(userId: string, rawMissionId: unknow
       throw new MissionHttpError(404, 'Profil pemain tidak ditemukan.');
     }
 
-    const nextCoins = Math.max(0, Math.round(Number(prof.coins) || 0)) + def.reward;
     const nowIso = new Date().toISOString();
 
-    const { error: upErr } = await supabase
-      .from('profiles')
-      .update({
-        coins: nextCoins,
-        updated_at: nowIso,
-      })
-      .eq('id', userId);
+    let rpcRes = await supabase.rpc('add_game_coins', {
+      p_user_id: userId,
+      p_coins: def.reward,
+      p_game_slug: `mission-${missionId}`,
+    });
 
-    if (upErr) {
+    if (rpcRes.error) {
+      rpcRes = await supabase.rpc('add_game_coins', {
+        p_user_id: userId,
+        p_coins: def.reward,
+        p_game_slug: 'juragan-ojol',
+      });
+    }
+
+    if (rpcRes.error) {
       throw new MissionHttpError(
         500,
-        `Gagal menambahkan Koin hadiah misi: ${upErr.message}`
+        `Gagal menambahkan Koin hadiah misi: ${rpcRes.error.message}`
       );
     }
 

@@ -191,3 +191,84 @@ export async function saveGameCloudSave(
     saveData: rawSaveData,
   };
 }
+
+type PublishedGameItem = Record<string, unknown>;
+
+let cachedGamesList: { items: PublishedGameItem[]; expiresAt: number } | null = null;
+let inFlightGamesFetch: Promise<PublishedGameItem[]> | null = null;
+
+export async function listPublishedGames(): Promise<PublishedGameItem[]> {
+  const now = Date.now();
+  if (cachedGamesList && cachedGamesList.expiresAt > now) {
+    return cachedGamesList.items;
+  }
+  if (inFlightGamesFetch) {
+    return inFlightGamesFetch;
+  }
+
+  inFlightGamesFetch = (async () => {
+    const supabase = getSupabaseAdmin();
+    const { data, error } = await supabase.from('games').select('*');
+    if (error) {
+      throw new GamePlayHttpError(500, `Gagal memuat katalog game: ${error.message}`);
+    }
+
+    const rows = Array.isArray(data) ? (data as Array<Record<string, unknown>>) : [];
+    const items: PublishedGameItem[] = rows
+      .filter((row) => {
+        const st = String(row.status ?? 'published').toLowerCase();
+        return st === 'published' || st === 'active' || st === 'live';
+      })
+      .sort((a, b) => {
+        const orderA = Number(a.sort_order ?? a.sortOrder ?? 999);
+        const orderB = Number(b.sort_order ?? b.sortOrder ?? 999);
+        if (orderA !== orderB) return orderA - orderB;
+        return String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''));
+      })
+      .map((row) => {
+        const coverUrl = (row.cover_url ??
+          row.coverUrl ??
+          row.thumbnail_url ??
+          row.thumbnailUrl ??
+          null) as string | null;
+        const gameUrl = (row.game_url ??
+          row.gameUrl ??
+          row.play_url ??
+          row.build_url ??
+          null) as string | null;
+        const sortOrder = Number(row.sort_order ?? row.sortOrder ?? 0) || 0;
+        const isFeatured = Boolean(row.is_featured ?? row.isFeatured ?? false);
+        const playsCount = Number(row.plays_count ?? row.playsCount ?? 0) || 0;
+
+        return {
+          ...row,
+          id: String(row.id ?? row.slug ?? ''),
+          slug: String(row.slug ?? ''),
+          title: String(row.title ?? 'Untitled Game'),
+          description: String(row.description ?? ''),
+          category: String(row.category ?? 'Simulation'),
+          status: String(row.status ?? 'published'),
+          sortOrder,
+          sort_order: sortOrder,
+          coverUrl,
+          cover_url: coverUrl,
+          gameUrl,
+          game_url: gameUrl,
+          isFeatured,
+          is_featured: isFeatured,
+          playsCount,
+          plays_count: playsCount,
+        };
+      });
+
+    cachedGamesList = {
+      items,
+      expiresAt: Date.now() + 60_000,
+    };
+    return items;
+  })().finally(() => {
+    inFlightGamesFetch = null;
+  });
+
+  return inFlightGamesFetch;
+}

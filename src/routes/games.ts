@@ -3,6 +3,7 @@ import { requireAuth } from '../middleware/auth.js';
 import {
   GamePlayHttpError,
   creditGameRewardCoins,
+  listPublishedGames,
   loadGameCloudSave,
   saveGameCloudSave,
 } from '../services/gamePlayService.js';
@@ -17,6 +18,27 @@ function getAuthUserId(c: unknown): string {
 }
 
 export const gameRoutes = new Hono();
+
+// GET /games
+gameRoutes.get('/', async (c) => {
+  try {
+    const games = await listPublishedGames();
+    return c.json({
+      ok: true,
+      total: games.length,
+      games,
+    });
+  } catch (err) {
+    if (err instanceof GamePlayHttpError) {
+      return c.json(
+        { ok: false, error: err.message },
+        err.status as 400 | 401 | 404 | 429 | 500
+      );
+    }
+    const msg = err instanceof Error ? err.message : 'Gagal memuat daftar game.';
+    return c.json({ ok: false, error: msg }, 500);
+  }
+});
 
 // POST /games/reward
 gameRoutes.post('/reward', requireAuth, async (c) => {
