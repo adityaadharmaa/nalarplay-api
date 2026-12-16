@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { invalidateCache } from '../lib/ttlCache.js';
 import { getWalletSnapshot } from './economyService.js';
@@ -13,6 +14,14 @@ export class GamePlayHttpError extends Error {
 
 const inFlightGameLocks = new Map<string, Promise<unknown>>();
 
+const MIN_SESSION_DURATION_SEC = 10;
+const MAX_SESSION_AGE_SEC = 7200;
+const MAX_COINS_PER_SEC = 3;
+const SCORE_PER_COIN = 10;
+const MAX_COINS_PER_SESSION = 250;
+const DAILY_COIN_CAP = 1500;
+const CLAIM_COOLDOWN_SEC = 12;
+
 function sanitizeSlug(raw: unknown): string {
   const slug = String(raw ?? '')
     .trim()
@@ -27,10 +36,64 @@ function sanitizeSlug(raw: unknown): string {
   return slug;
 }
 
+function hashFingerprint(raw: string): string {
+  return crypto.createHash('sha256').update(raw || 'unknown').digest('hex').slice(0, 16);
+}
+
+export async function startGameSession(
+  userId: string,
+  params: {
+    gameSlug?: unknown;
+    ip?: string;
+    userAgent?: string;
+  }
+) {
+  const gameSlug = sanitizeSlug(params.gameSlug ?? 'juragan-ojol');
+  const supabase = getSupabaseAdmin();
+
+  // Hanguskan sesi menggantung agar user tidak bisa menimbun tiket sesi
+  await supabase
+    .from('game_sessions')
+    .update({ status: 'expired', flag_reason: 'SUPERSEDED_BY_NEW_SESSION' })
+    .eq('user_id', userId)
+    .eq('status', 'active');
+
+  const nonce = crypto.randomBytes(16).toString('hex');
+  const ipHash = hashFingerprint(params.ip || 'unknown');
+  const uaHash = hashFingerprint(params.userAgent || 'unknown');
+
+  const { data, error } = await supabase
+    .from('game_sessions')
+    .insert({
+      user_id: userId,
+      game_slug: gameSlug,
+      nonce,
+      ip_hash: ipHash,
+      ua_hash: uaHash,
+    })
+    .select('id, nonce, started_at')
+    .single();
+
+  if (error || !data) {
+    throw new GamePlayHttpError(500, 'Gagal memulai sesi permainan.');
+  }
+
+  return {
+    sessionId: data.id,
+    session_id: data.id,
+    gameSlug,
+    nonce: data.nonce,
+    startedAt: data.started_at,
+    minDurationSec: MIN_SESSION_DURATION_SEC,
+  };
+}
+
 export async function creditGameRewardCoins(
   userId: string,
   params: {
     gameSlug?: unknown;
+    sessionId?: unknown;
+    nonce?: unknown;
     coins?: unknown;
     amount?: unknown;
     score?: unknown;
@@ -38,58 +101,84 @@ export async function creditGameRewardCoins(
   }
 ) {
   const gameSlug = sanitizeSlug(params.gameSlug ?? 'juragan-ojol');
-  const rawCoins = params.coins !== undefined ? params.coins : params.amount;
-  const coins = Math.round(Number(rawCoins));
+  const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+  const nonce = typeof params.nonce === 'string' ? params.nonce.trim() : '';
 
-  if (!Number.isSafeInteger(coins) || coins < 1 || coins > 25_000) {
+  if (!sessionId || !nonce) {
     throw new GamePlayHttpError(
       400,
-      'Reward Koin permainan harus berupa bilangan bulat antara 1 hingga 25.000 per klaim.'
+      'Tiket sesi permainan (sessionId & nonce) wajib disertakan.'
     );
   }
 
+  const rawScore = Number(params.score ?? 0);
+  const score = Number.isFinite(rawScore) ? Math.max(0, Math.floor(rawScore)) : 0;
+
+  const rawCoins = params.coins !== undefined ? params.coins : params.amount;
+  const parsedCoins = rawCoins !== undefined && rawCoins !== null ? Math.floor(Number(rawCoins)) : null;
+  const requestedCoins =
+    parsedCoins !== null && Number.isSafeInteger(parsedCoins) && parsedCoins > 0
+      ? parsedCoins
+      : null;
+
+  if (score <= 0 && !requestedCoins) {
+    throw new GamePlayHttpError(400, 'Skor atau klaim reward permainan tidak valid.');
+  }
+
   const lockKey = `game-reward:${userId}`;
-  const existing = inFlightGameLocks.get(lockKey);
-  if (existing) {
+  if (inFlightGameLocks.has(lockKey)) {
     throw new GamePlayHttpError(429, 'Permintaan klaim reward sedang diproses.');
   }
 
   const task = (async () => {
     const supabase = getSupabaseAdmin();
 
-    const rpcRes = await supabase.rpc('add_game_coins', {
+    const { data, error } = await supabase.rpc('claim_game_reward_v2', {
+      p_session_id: sessionId,
       p_user_id: userId,
-      p_coins: coins,
       p_game_slug: gameSlug,
+      p_nonce: nonce,
+      p_score: score,
+      p_requested_coins: requestedCoins,
+      p_min_duration_sec: MIN_SESSION_DURATION_SEC,
+      p_max_session_age_sec: MAX_SESSION_AGE_SEC,
+      p_max_coins_per_sec: MAX_COINS_PER_SEC,
+      p_score_per_coin: SCORE_PER_COIN,
+      p_max_coins_per_session: MAX_COINS_PER_SESSION,
+      p_daily_coin_cap: DAILY_COIN_CAP,
+      p_cooldown_sec: CLAIM_COOLDOWN_SEC,
     });
 
-    if (rpcRes.error) {
-      const { data: prof, error: readErr } = await supabase
-        .from('profiles')
-        .select('coins')
-        .eq('id', userId)
-        .single();
-
-      if (readErr || !prof) {
-        throw new GamePlayHttpError(404, 'Profil pemain tidak ditemukan.');
+    if (error) {
+      const msg = error.message || '';
+      if (msg.includes('SESSION_NOT_FOUND')) {
+        throw new GamePlayHttpError(404, 'Sesi permainan tidak ditemukan.');
       }
-
-      const nextCoins = Math.max(0, Math.round(Number(prof.coins) || 0)) + coins;
-      const { error: upErr } = await supabase
-        .from('profiles')
-        .update({
-          coins: nextCoins,
-          updated_at: new Date().toISOString(),
-        })
-        .eq('id', userId);
-
-      if (upErr) {
-        throw new GamePlayHttpError(
-          500,
-          `Gagal menambahkan Koin permainan: ${upErr.message}`
-        );
+      if (msg.includes('SESSION_ALREADY_USED')) {
+        throw new GamePlayHttpError(409, 'Reward untuk sesi permainan ini sudah diklaim.');
       }
+      if (msg.includes('SESSION_EXPIRED')) {
+        throw new GamePlayHttpError(410, 'Sesi permainan telah kedaluwarsa. Mulai ulang game.');
+      }
+      if (
+        msg.includes('DURATION_TOO_SHORT') ||
+        msg.includes('IMPOSSIBLE_REWARD_RATE') ||
+        msg.includes('INVALID_NONCE') ||
+        msg.includes('SLUG_MISMATCH')
+      ) {
+        throw new GamePlayHttpError(403, 'Aktivitas permainan terdeteksi tidak valid.');
+      }
+      if (msg.includes('CLAIM_COOLDOWN')) {
+        throw new GamePlayHttpError(429, 'Terlalu cepat mengklaim reward. Tunggu beberapa detik.');
+      }
+      if (msg.includes('DAILY_CAP_REACHED')) {
+        throw new GamePlayHttpError(429, 'Batas maksimal Koin bermain harian sudah tercapai.');
+      }
+      throw new GamePlayHttpError(400, `Klaim reward ditolak: ${msg}`);
     }
+
+    const rpcResult = (data ?? {}) as Record<string, unknown>;
+    const creditedCoins = Number(rpcResult.credited_coins ?? 0) || 0;
 
     // Tandai misi harian "Mainkan Game Simulasi Hari Ini" otomatis selesai
     await recordDailyMissionProgress(userId, 'daily_play_game', 1).catch(() => null);
@@ -99,7 +188,11 @@ export async function creditGameRewardCoins(
 
     return {
       gameSlug,
-      creditedCoins: coins,
+      sessionId,
+      creditedCoins,
+      elapsedSec: Number(rpcResult.elapsed_sec ?? 0),
+      dailyEarned: Number(rpcResult.daily_earned ?? 0),
+      dailyCap: Number(rpcResult.daily_cap ?? DAILY_COIN_CAP),
       wallet: snap.wallet,
     };
   })().finally(() => {
