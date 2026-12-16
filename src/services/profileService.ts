@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { getSupabaseAdmin } from '../lib/supabase.js';
 import { invalidateCache } from '../lib/ttlCache.js';
 
@@ -9,228 +10,258 @@ export class ProfileHttpError extends Error {
   }
 }
 
-interface UserMetaStorage {
-  bio?: string | null;
-  bannerUrl?: string | null;
-  favorites?: string[];
-}
-
-async function readUserMeta(userId: string): Promise<UserMetaStorage> {
-  const supabase = getSupabaseAdmin();
-  try {
-    const { data, error } = await supabase.storage
-      .from('game-assets')
-      .download(`user-meta/${userId}.json`);
-    if (!error && data) {
-      const parsed = JSON.parse(await data.text()) as UserMetaStorage;
-      return {
-        bio: typeof parsed.bio === 'string' ? parsed.bio : null,
-        bannerUrl: typeof parsed.bannerUrl === 'string' ? parsed.bannerUrl : null,
-        favorites: Array.isArray(parsed.favorites)
-          ? parsed.favorites.filter((x): x is string => typeof x === 'string')
-          : [],
-      };
+function resolveDisplayName(row: Record<string, unknown>): string {
+  const candidates = [row.display_name, row.full_name, row.username];
+  for (const c of candidates) {
+    if (typeof c === 'string' && c.trim().length > 0) {
+      return c.trim();
     }
-  } catch {
-    // Belum ada metadata tambahan
   }
-  return { bio: null, bannerUrl: null, favorites: [] };
+  const email = typeof row.email === 'string' ? row.email.trim() : '';
+  if (email.includes('@')) {
+    return email.split('@')[0];
+  }
+  return 'Juragan NalarPlay';
 }
 
-async function writeUserMeta(userId: string, meta: UserMetaStorage): Promise<void> {
-  const supabase = getSupabaseAdmin();
-  await supabase.storage
-    .from('game-assets')
-    .upload(`user-meta/${userId}.json`, JSON.stringify(meta, null, 2), {
-      contentType: 'application/json',
-      upsert: true,
-      cacheControl: '5',
-    });
+function normalizeFavorites(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return Array.from(
+    new Set(
+      raw
+        .map((item) => String(item ?? '').trim())
+        .filter((item) => item.length > 0 && item.length <= 80)
+    )
+  ).slice(0, 100);
 }
 
-export async function getUserProfileDetails(userId: string, authEmail?: string | null) {
-  const supabase = getSupabaseAdmin();
-  const [profRes, meta] = await Promise.all([
-    supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
-    readUserMeta(userId),
-  ]);
-
-  if (profRes.error) {
-    throw new ProfileHttpError(
-      500,
-      `Gagal memuat profil pengguna: ${profRes.error.message}`
-    );
-  }
-
-  const row = (profRes.data ?? {}) as Record<string, unknown>;
-  const dbFavorites = Array.isArray(row.favorites)
-    ? (row.favorites as unknown[]).filter((x): x is string => typeof x === 'string')
-    : null;
-
-  const favorites = dbFavorites ?? meta.favorites ?? [];
-  const diamonds = Math.max(0, Math.round(Number(row.diamonds) || 0));
-  const coins = Math.max(0, Math.round(Number(row.coins) || 0));
+function formatProfilePayload(row: Record<string, unknown>) {
+  const displayName = resolveDisplayName(row);
+  const fullName =
+    typeof row.full_name === 'string' && row.full_name.trim()
+      ? row.full_name.trim()
+      : displayName;
+  const avatarUrl = typeof row.avatar_url === 'string' ? row.avatar_url : null;
+  const bannerUrl = typeof row.banner_url === 'string' ? row.banner_url : null;
   const isVip = Boolean(row.is_vip);
 
   return {
-    id: userId,
+    id: String(row.id ?? ''),
     username: typeof row.username === 'string' ? row.username : null,
-    fullName: typeof row.full_name === 'string' ? row.full_name : null,
-    email:
-      (typeof row.email === 'string' && row.email ? row.email : null) ??
-      authEmail ??
-      null,
-    bio:
-      typeof row.bio === 'string' && row.bio.trim()
-        ? row.bio.trim()
-        : meta.bio ?? null,
-    avatarUrl: typeof row.avatar_url === 'string' ? row.avatar_url : null,
-    bannerUrl:
-      typeof row.banner_url === 'string' && row.banner_url.trim()
-        ? row.banner_url.trim()
-        : meta.bannerUrl ?? null,
+    displayName,
+    display_name: displayName,
+    fullName,
+    full_name: fullName,
+    email: typeof row.email === 'string' ? row.email : null,
+    bio: typeof row.bio === 'string' ? row.bio : '',
+    avatarUrl,
+    avatar_url: avatarUrl,
+    bannerUrl,
+    banner_url: bannerUrl,
     role: typeof row.role === 'string' ? row.role : 'user',
-    diamonds,
-    coins,
+    diamonds: Math.max(0, Math.round(Number(row.diamonds) || 0)),
+    coins: Math.max(0, Math.round(Number(row.coins) || 0)),
     isVip,
-    favorites,
-    achievements: [
-      {
-        id: 'vip_member',
-        title: 'Member VIP NalarPlay',
-        unlocked: isVip,
-      },
-      {
-        id: 'coin_tycoon',
-        title: 'Juragan 100.000 Koin',
-        unlocked: coins >= 100_000,
-      },
-      {
-        id: 'diamond_collector',
-        title: 'Kolektor 100 Berlian',
-        unlocked: diamonds >= 100,
-      },
-    ],
+    is_vip: isVip,
+    favorites: normalizeFavorites(row.favorites),
+    achievements: Array.isArray(row.achievements) ? row.achievements : [],
+    updatedAt: typeof row.updated_at === 'string' ? row.updated_at : null,
   };
 }
 
-export async function updateUserProfileDetails(
-  userId: string,
-  input: Record<string, unknown>,
-  authEmail?: string | null
-) {
+export async function getUserProfile(userId: string) {
   const supabase = getSupabaseAdmin();
-  const [existingRes, meta] = await Promise.all([
-    supabase.from('profiles').select('*').eq('id', userId).maybeSingle(),
-    readUserMeta(userId),
-  ]);
+  const { data, error } = await supabase
+    .from('profiles')
+    .select('*')
+    .eq('id', userId)
+    .maybeSingle();
 
-  const existingRow = (existingRes.data ?? {}) as Record<string, unknown>;
-  const existingCols = new Set(Object.keys(existingRow));
-  const dbPatch: Record<string, unknown> = {};
-  const nextMeta: UserMetaStorage = { ...meta };
-
-  if (input.username !== undefined) {
-    const cleanUser = String(input.username ?? '')
-      .trim()
-      .replace(/[^a-zA-Z0-9_.-]/g, '')
-      .slice(0, 32);
-    if (cleanUser.length < 3) {
-      throw new ProfileHttpError(400, 'Username minimal 3 karakter alfanumerik.');
-    }
-    if (existingCols.has('username')) dbPatch.username = cleanUser;
+  if (error) {
+    throw new ProfileHttpError(500, `Gagal memuat profil: ${error.message}`);
+  }
+  if (!data) {
+    throw new ProfileHttpError(404, 'Profil pengguna tidak ditemukan.');
   }
 
-  const rawFullName = input.fullName !== undefined ? input.fullName : input.full_name;
-  if (rawFullName !== undefined) {
-    const cleanName = String(rawFullName ?? '').trim().slice(0, 60);
+  return formatProfilePayload(data as Record<string, unknown>);
+}
+
+export async function updateUserProfile(
+  userId: string,
+  body: Record<string, unknown>
+) {
+  const supabase = getSupabaseAdmin();
+  const updatePayload: Record<string, unknown> = {
+    updated_at: new Date().toISOString(),
+  };
+
+  if (body.username !== undefined) {
+    const rawUser = String(body.username ?? '').trim().toLowerCase();
+    if (rawUser.length > 0) {
+      if (!/^[a-z0-9_.-]{3,32}$/.test(rawUser)) {
+        throw new ProfileHttpError(
+          400,
+          'Username harus 3–32 karakter (huruf kecil, angka, titik, garis bawah, atau strip).'
+        );
+      }
+      const { data: existingUser } = await supabase
+        .from('profiles')
+        .select('id')
+        .eq('username', rawUser)
+        .neq('id', userId)
+        .maybeSingle();
+
+      if (existingUser) {
+        throw new ProfileHttpError(409, 'Username sudah digunakan pemain lain.');
+      }
+      updatePayload.username = rawUser;
+    } else {
+      updatePayload.username = null;
+    }
+  }
+
+  const incomingDisplay =
+    body.displayName !== undefined
+      ? body.displayName
+      : body.display_name !== undefined
+        ? body.display_name
+        : undefined;
+  const incomingFull =
+    body.fullName !== undefined
+      ? body.fullName
+      : body.full_name !== undefined
+        ? body.full_name
+        : undefined;
+
+  if (incomingDisplay !== undefined || incomingFull !== undefined) {
+    const cleanName = String(incomingDisplay ?? incomingFull ?? '')
+      .trim()
+      .slice(0, 60);
     if (cleanName.length < 2) {
       throw new ProfileHttpError(400, 'Nama tampilan minimal 2 karakter.');
     }
-    if (existingCols.has('full_name')) dbPatch.full_name = cleanName;
+    updatePayload.display_name = cleanName;
+    updatePayload.full_name = cleanName;
   }
 
-  if (input.bio !== undefined) {
-    const cleanBio = String(input.bio ?? '').trim().slice(0, 200);
-    nextMeta.bio = cleanBio || null;
-    if (existingCols.has('bio')) dbPatch.bio = cleanBio || null;
+  if (body.bio !== undefined) {
+    updatePayload.bio = String(body.bio ?? '').trim().slice(0, 300);
   }
 
-  const rawAvatar = input.avatarUrl !== undefined ? input.avatarUrl : input.avatar_url;
-  if (rawAvatar !== undefined) {
-    const cleanAvatar = String(rawAvatar ?? '').trim().slice(0, 500);
-    if (existingCols.has('avatar_url')) dbPatch.avatar_url = cleanAvatar || null;
-  }
-
-  const rawBanner = input.bannerUrl !== undefined ? input.bannerUrl : input.banner_url;
-  if (rawBanner !== undefined) {
-    const cleanBanner = String(rawBanner ?? '').trim().slice(0, 500);
-    nextMeta.bannerUrl = cleanBanner || null;
-    if (existingCols.has('banner_url')) dbPatch.banner_url = cleanBanner || null;
-  }
-
-  if (Array.isArray(input.favorites)) {
-    const cleanFavs = input.favorites
-      .map((x) => String(x ?? '').trim())
-      .filter(Boolean)
-      .slice(0, 50);
-    nextMeta.favorites = cleanFavs;
-    if (existingCols.has('favorites')) dbPatch.favorites = cleanFavs;
-  }
-
-  if (Object.keys(dbPatch).length > 0) {
-    if (existingCols.has('updated_at')) {
-      dbPatch.updated_at = new Date().toISOString();
+  const incomingAvatar =
+    body.avatarUrl !== undefined
+      ? body.avatarUrl
+      : body.avatar_url !== undefined
+        ? body.avatar_url
+        : undefined;
+  if (incomingAvatar !== undefined) {
+    const cleanAvatar = incomingAvatar === null ? '' : String(incomingAvatar).trim();
+    if (cleanAvatar.length > 600) {
+      throw new ProfileHttpError(400, 'URL avatar terlalu panjang.');
     }
-    const { error: upErr } = await supabase
-      .from('profiles')
-      .update(dbPatch)
-      .eq('id', userId);
-
-    if (upErr) {
-      throw new ProfileHttpError(
-        500,
-        `Gagal memperbarui profil: ${upErr.message}`
-      );
-    }
+    updatePayload.avatar_url = cleanAvatar || null;
   }
 
-  await writeUserMeta(userId, nextMeta);
+  const incomingBanner =
+    body.bannerUrl !== undefined
+      ? body.bannerUrl
+      : body.banner_url !== undefined
+        ? body.banner_url
+        : undefined;
+  if (incomingBanner !== undefined) {
+    const cleanBanner = incomingBanner === null ? '' : String(incomingBanner).trim();
+    if (cleanBanner.length > 600) {
+      throw new ProfileHttpError(400, 'URL banner terlalu panjang.');
+    }
+    updatePayload.banner_url = cleanBanner || null;
+  }
+
+  if (body.favorites !== undefined) {
+    updatePayload.favorites = normalizeFavorites(body.favorites);
+  }
+
+  const { data, error } = await supabase
+    .from('profiles')
+    .update(updatePayload)
+    .eq('id', userId)
+    .select('*')
+    .single();
+
+  if (error || !data) {
+    throw new ProfileHttpError(
+      500,
+      `Gagal memperbarui profil: ${error?.message || 'Unknown error'}`
+    );
+  }
+
+  // Sinkronkan juga metadata author pada postingan & komentar lama agar konsisten
+  const syncedName = resolveDisplayName(data as Record<string, unknown>);
+  const syncedAvatar = typeof data.avatar_url === 'string' ? data.avatar_url : null;
+  await Promise.allSettled([
+    supabase
+      .from('community_posts')
+      .update({ author_name: syncedName, author_avatar_url: syncedAvatar })
+      .eq('user_id', userId),
+    supabase
+      .from('community_comments')
+      .update({ author_name: syncedName, author_avatar_url: syncedAvatar })
+      .eq('user_id', userId),
+  ]);
+
   invalidateCache(`auth:session:${userId}`);
+  invalidateCache('leaderboard:');
 
-  return getUserProfileDetails(userId, authEmail);
+  return formatProfilePayload(data as Record<string, unknown>);
 }
 
-export async function toggleUserFavoriteGame(
-  userId: string,
-  rawGameId: unknown,
-  authEmail?: string | null
-) {
-  const gameId = String(rawGameId ?? '').trim().slice(0, 80);
-  if (!gameId) {
-    throw new ProfileHttpError(400, 'ID game favorit wajib diisi.');
+export async function toggleFavoriteGame(userId: string, rawGameId: string) {
+  const gameId = String(rawGameId ?? '').trim();
+  if (!gameId || gameId.length > 80) {
+    throw new ProfileHttpError(400, 'ID atau slug game tidak valid.');
   }
 
-  const current = await getUserProfileDetails(userId, authEmail);
-  const exists = current.favorites.includes(gameId);
-  const nextFavorites = exists
-    ? current.favorites.filter((id) => id !== gameId)
-    : [...current.favorites, gameId];
+  const supabase = getSupabaseAdmin();
+  const { data: current, error: readErr } = await supabase
+    .from('profiles')
+    .select('favorites')
+    .eq('id', userId)
+    .single();
 
-  const updated = await updateUserProfileDetails(
-    userId,
-    { favorites: nextFavorites },
-    authEmail
-  );
+  if (readErr || !current) {
+    throw new ProfileHttpError(404, 'Profil pengguna tidak ditemukan.');
+  }
+
+  const list = normalizeFavorites(current.favorites);
+  const exists = list.includes(gameId);
+  const nextFavorites = exists
+    ? list.filter((item) => item !== gameId)
+    : [...list, gameId];
+
+  const { data: updated, error: upErr } = await supabase
+    .from('profiles')
+    .update({
+      favorites: nextFavorites,
+      updated_at: new Date().toISOString(),
+    })
+    .eq('id', userId)
+    .select('*')
+    .single();
+
+  if (upErr || !updated) {
+    throw new ProfileHttpError(
+      500,
+      `Gagal memperbarui favorit: ${upErr?.message || 'Unknown error'}`
+    );
+  }
 
   return {
-    gameId,
     favorited: !exists,
-    profile: updated,
+    profile: formatProfilePayload(updated as Record<string, unknown>),
   };
 }
 
-export async function createProfileMediaSignedUploadUrl(
+export async function createProfileMediaUploadUrl(
   userId: string,
   params: {
     fileName?: unknown;
@@ -239,47 +270,42 @@ export async function createProfileMediaSignedUploadUrl(
     mediaType?: unknown;
   }
 ) {
-  const rawName = String(params.fileName ?? 'media.webp').trim();
-  const safeName = rawName.replace(/[^a-zA-Z0-9._-]/g, '_').slice(-64) || 'media.webp';
-  const contentType = String(params.contentType ?? 'image/webp').trim();
-
-  if (!contentType.startsWith('image/')) {
-    throw new ProfileHttpError(400, 'File harus berupa gambar (image/*).');
-  }
-
+  const mediaType = params.mediaType === 'banner' ? 'banner' : 'avatar';
   const fileSize = Number(params.fileSize ?? 0);
-  if (Number.isFinite(fileSize) && fileSize > 5 * 1024 * 1024) {
-    throw new ProfileHttpError(400, 'Ukuran gambar maksimal 5 MB.');
+  if (fileSize > 5 * 1024 * 1024) {
+    throw new ProfileHttpError(400, 'Ukuran file maksimal 5 MB.');
   }
 
-  const mediaType =
-    String(params.mediaType ?? 'avatar').toLowerCase() === 'banner'
-      ? 'banner'
-      : 'avatar';
-  const objectPath = `profile-media/${userId}/${mediaType}-${Date.now()}-${safeName}`;
+  const rawName = String(params.fileName ?? `${mediaType}.webp`)
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]/g, '-')
+    .replace(/-+/g, '-')
+    .slice(0, 64);
+
+  const safeName = rawName || `${mediaType}.webp`;
+  const path = `profile-media/${userId}/${mediaType}-${Date.now()}-${crypto.randomBytes(3).toString('hex')}-${safeName}`;
 
   const supabase = getSupabaseAdmin();
   const { data, error } = await supabase.storage
     .from('game-assets')
-    .createSignedUploadUrl(objectPath);
+    .createSignedUploadUrl(path);
 
   if (error || !data) {
     throw new ProfileHttpError(
       500,
-      `Gagal membuat Signed Upload URL media profil: ${error?.message || 'unknown'}`
+      `Gagal membuat Signed Upload URL: ${error?.message || 'Unknown error'}`
     );
   }
 
-  const { data: pubData } = supabase.storage
-    .from('game-assets')
-    .getPublicUrl(objectPath);
+  const { data: pub } = supabase.storage.from('game-assets').getPublicUrl(path);
 
   return {
     bucket: 'game-assets',
-    path: objectPath,
+    path,
     token: data.token,
     signedUrl: data.signedUrl,
-    publicUrl: pubData.publicUrl,
+    publicUrl: pub.publicUrl,
     method: 'PUT',
     expiresIn: 3600,
   };

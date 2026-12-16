@@ -1,97 +1,86 @@
 import { Hono } from 'hono';
+import type { AppEnv } from '../types/hono.js';
 import { requireAuth } from '../middleware/auth.js';
 import {
   ProfileHttpError,
-  getUserProfileDetails,
-  updateUserProfileDetails,
-  toggleUserFavoriteGame,
-  createProfileMediaSignedUploadUrl,
+  createProfileMediaUploadUrl,
+  getUserProfile,
+  toggleFavoriteGame,
+  updateUserProfile,
 } from '../services/profileService.js';
 
-function getAuthUser(c: unknown): { id: string; email?: string | null } {
-  const ctx = c as {
-    get?: (key: string) => { id?: string; email?: string | null } | undefined;
-  };
-  const user = typeof ctx.get === 'function' ? ctx.get('user') : undefined;
-  if (!user?.id) {
-    throw new ProfileHttpError(401, 'Sesi tidak valid. Silakan login kembali.');
-  }
-  return { id: user.id, email: user.email ?? null };
-}
+type HttpStatus = 400 | 401 | 403 | 404 | 409 | 500;
 
-export const profileRoutes = new Hono();
+export const profileRoutes = new Hono<AppEnv>();
 
-// GET /profile/me
 profileRoutes.get('/me', requireAuth, async (c) => {
   try {
-    const user = getAuthUser(c);
-    const profile = await getUserProfileDetails(user.id, user.email);
-    return c.json({
-      ok: true,
-      profile,
-    });
+    const user = c.get('user');
+    const profile = await getUserProfile(user.id);
+    return c.json({ ok: true, profile });
   } catch (err) {
     if (err instanceof ProfileHttpError) {
-      return c.json({ ok: false, error: err.message }, err.status as 400 | 401 | 404 | 500);
+      return c.json({ ok: false, error: err.message }, err.status as HttpStatus);
     }
-    const msg = err instanceof Error ? err.message : 'Gagal memuat profil.';
-    return c.json({ ok: false, error: msg }, 500);
+    return c.json({ ok: false, error: 'Gagal memuat profil.' }, 500);
   }
 });
 
-// PATCH /profile/me
 profileRoutes.patch('/me', requireAuth, async (c) => {
   try {
-    const user = getAuthUser(c);
+    const user = c.get('user');
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const profile = await updateUserProfileDetails(user.id, body, user.email);
-    return c.json({
-      ok: true,
-      profile,
-    });
+    const profile = await updateUserProfile(user.id, body);
+    return c.json({ ok: true, profile });
   } catch (err) {
     if (err instanceof ProfileHttpError) {
-      return c.json({ ok: false, error: err.message }, err.status as 400 | 401 | 404 | 500);
+      return c.json({ ok: false, error: err.message }, err.status as HttpStatus);
     }
-    const msg = err instanceof Error ? err.message : 'Gagal memperbarui profil.';
-    return c.json({ ok: false, error: msg }, 500);
+    return c.json({ ok: false, error: 'Gagal memperbarui profil.' }, 500);
   }
 });
 
-// POST /profile/favorites/:gameId
+profileRoutes.put('/me', requireAuth, async (c) => {
+  try {
+    const user = c.get('user');
+    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
+    const profile = await updateUserProfile(user.id, body);
+    return c.json({ ok: true, profile });
+  } catch (err) {
+    if (err instanceof ProfileHttpError) {
+      return c.json({ ok: false, error: err.message }, err.status as HttpStatus);
+    }
+    return c.json({ ok: false, error: 'Gagal memperbarui profil.' }, 500);
+  }
+});
+
 profileRoutes.post('/favorites/:gameId', requireAuth, async (c) => {
   try {
-    const user = getAuthUser(c);
-    const gameId = c.req.param('gameId');
-    const result = await toggleUserFavoriteGame(user.id, gameId, user.email);
-    return c.json({
-      ok: true,
-      ...result,
-    });
+    const user = c.get('user');
+    const gameId = c.req.param('gameId') ?? '';
+    if (!gameId) {
+      return c.json({ ok: false, error: 'ID atau slug game tidak valid.' }, 400);
+    }
+    const result = await toggleFavoriteGame(user.id, gameId);
+    return c.json({ ok: true, ...result });
   } catch (err) {
     if (err instanceof ProfileHttpError) {
-      return c.json({ ok: false, error: err.message }, err.status as 400 | 401 | 404 | 500);
+      return c.json({ ok: false, error: err.message }, err.status as HttpStatus);
     }
-    const msg = err instanceof Error ? err.message : 'Gagal memperbarui game favorit.';
-    return c.json({ ok: false, error: msg }, 500);
+    return c.json({ ok: false, error: 'Gagal memperbarui favorit.' }, 500);
   }
 });
 
-// POST /profile/media-url
 profileRoutes.post('/media-url', requireAuth, async (c) => {
   try {
-    const user = getAuthUser(c);
+    const user = c.get('user');
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const result = await createProfileMediaSignedUploadUrl(user.id, body);
-    return c.json({
-      ok: true,
-      ...result,
-    });
+    const result = await createProfileMediaUploadUrl(user.id, body);
+    return c.json({ ok: true, ...result });
   } catch (err) {
     if (err instanceof ProfileHttpError) {
-      return c.json({ ok: false, error: err.message }, err.status as 400 | 401 | 404 | 500);
+      return c.json({ ok: false, error: err.message }, err.status as HttpStatus);
     }
-    const msg = err instanceof Error ? err.message : 'Gagal membuat URL unggah media.';
-    return c.json({ ok: false, error: msg }, 500);
+    return c.json({ ok: false, error: 'Gagal membuat URL unggah media.' }, 500);
   }
 });
