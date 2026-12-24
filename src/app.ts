@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import juraganIspRoutes from './routes/juraganIsp.js';
 import { logger } from 'hono/logger';
 import { corsMiddleware } from './middleware/cors.js';
 import { healthRoutes } from './routes/health.js';
@@ -45,6 +46,7 @@ app.route('/topup', topupRoutes);
 app.route('/wallet', walletRoutes);
 app.route('/missions', missionRoutes);
 app.route('/games', gameRoutes);
+app.route('/games/juragan-isp', juraganIspRoutes);
 app.route('/profile', profileRoutes);
 app.route('/donation', donationRoutes);
 app.route('/developer', developerRoutes);
